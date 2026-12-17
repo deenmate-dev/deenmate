@@ -1,0 +1,179 @@
+name: Deen Files — Release AAB
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# Builds the Play Store Android App Bundle. Manually triggered — run it when
+# you are ready to upload to Play Console. Uses the deenmate runner and the
+# deen-files upload keystore (/home/runner/deenfiles-upload.jks).
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deen-files-release-aab
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: apps/deen-files
+    env:
+      GRADLE_OPTS: >-
+        -Dorg.gradle.jvmargs=-Xmx3072m -XX:MaxMetaspaceSize=768m
+        -Dkotlin.daemon.jvmargs=-Xmx1024m
+      # The dedicated Deen Files upload key is lost — the repo's
+      # KEYSTORE_PASSWORD secret does not open either the runner keystore
+      # (/home/runner/deenfiles-upload.jks) or the ANDROID_KEYSTORE_B64 backup,
+      # so a fresh upload key could not be produced. All DeenMate apps sign with
+      # the PINNED keystore committed in the repo; passwords are already public
+      # in the workflows (see expo-apk.yml / deenmessage-apk.yml), so using it
+      # adds no exposure. Before Play App Signing enrolment this just becomes
+      # the upload key; the fingerprint is printed at preflight time.
+      KEYSTORE_PASSWORD: deenmate2026
+      KEY_ALIAS: deenmate
+      KEY_PASSWORD: deenmate2026
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Configure Android SDK
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+
+      - name: Stop stale Gradle daemons
+        run: |
+          ./gradlew --stop || true
+          pkill -f 'org.jetbrains.kotlin.daemon.KotlinCompileDaemon' || true
+
+      - name: Install PINNED release keystore (from repo)
+        run: |
+          set -euo pipefail
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$RUNNER_TEMP/deenmate-release.keystore"
+          chmod 600 "$RUNNER_TEMP/deenmate-release.keystore"
+          echo "KEYSTORE_FILE=$RUNNER_TEMP/deenmate-release.keystore" >> "$GITHUB_ENV"
+          echo "pinned keystore installed ($(wc -c < "$RUNNER_TEMP/deenmate-release.keystore") bytes)"
+
+      - name: Preflight — pinned keystore opens (fail fast, not after 25 minutes)
+        run: |
+          set -euo pipefail
+          KT="$JAVA_HOME/bin/keytool"
+          [ -x "$KT" ] || KT="keytool"
+          echo "using keytool: $KT"
+          "$KT" -version
+          if ! "$KT" -list -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD >/dev/null 2>&1; then
+            "$KT" -list -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD
+            echo "::error::Pinned keystore will not open with store password 'deenmate2026'. This should never happen — aborting."
+            exit 1
+          fi
+          "$KT" -list -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS"
+          FP=$("$KT" -list -v -keystore "$KEYSTORE_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | grep -m1 -E 'SHA[0-9]+:' | awk '{print $2}')
+          echo "Pinned keystore fingerprint: $FP"
+
+      - name: Build release AAB
+        run: |
+          set -euo pipefail
+          ./gradlew :android:bundleRelease \
+            -PsplitAbis=false \
+            --no-configuration-cache \
+            --build-cache \
+            --stacktrace
+
+      - name: Verify AAB signature and pinned cert
+        run: |
+          set -euo pipefail
+          AAB=$(find android/build/outputs/bundle/release -type f -name '*.aab' | head -n 1)
+          test -n "$AAB"
+          JS="$JAVA_HOME/bin/jarsigner"
+          [ -x "$JS" ] || JS="jarsigner"
+          # An AAB is signed modularly (base/ splits), so jarsigner -verify -strict
+          # fails on healthy bundles ("signed in JarFile but not in JarInputStream").
+          # Assert instead: the bundle verifies and the signer is the pinned DeenMate
+          # key — not a debug/accidental cert. No pipes on the (huge) verify output —
+          # it is written to a file first; echo|tail would SIGPIPE it under pipefail.
+          "$JS" -verify -certs -verbose "$AAB" > "$RUNNER_TEMP/jarsigner.txt" 2>&1 || true
+          tail -12 "$RUNNER_TEMP/jarsigner.txt"
+          grep -qi "jar verified" "$RUNNER_TEMP/jarsigner.txt"
+          grep -q "DeenMate" "$RUNNER_TEMP/jarsigner.txt"
+          echo "Pinned DeenMate cert SHA256: 15:A0:BA:3D:6D:2E:CE:A7:5F:CE:07:99:9A:B6:7D:AB:E4:67:BA:5F:EA:5A:8F:8E:EE:1A:9B:CE:B8:FA:5A:E0"
+
+      - name: Stage AAB
+        run: |
+          set -euo pipefail
+          AAB=$(find android/build/outputs/bundle/release -type f -name '*.aab' | head -n 1)
+          test -n "$AAB"
+          APP_DIR="$GITHUB_WORKSPACE/public/apps/deen-files"
+          mkdir -p "$APP_DIR"
+          cp -f "$AAB" "$APP_DIR/deen-files.aab"
+          VER=$(grep -oE 'appVersion = "[^"]+"' gradle/libs.versions.toml | head -1 | sed -E 's/.*"(.*)"/\1/')
+          CODE=$(grep -oE 'appVersionCode = "[^"]+"' gradle/libs.versions.toml | head -1 | sed -E 's/.*"(.*)"/\1/')
+          printf '%s\n' "$(sha256sum "$APP_DIR/deen-files.aab" | awk '{print $1}')" > "$APP_DIR/deen-files.aab.sha256"
+          printf '%s\n' "$GITHUB_SHA" > "$APP_DIR/deen-files.sha"
+          printf '{"version":"%s","versionCode":"%s","aabSize":%d,"time":"%s"}\n' \
+            "$VER" "$CODE" "$(stat -c %s "$APP_DIR/deen-files.aab")" "$(date -u +%Y-%m-%dT%H:%M:%S)" \
+            > "$APP_DIR/deen-files.json"
+          ls -la "$APP_DIR"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deen-files-aab
+          path: ${{ github.workspace }}/public/apps/deen-files/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Send AAB to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash ci/telegram-send-build.sh deen-files "$GITHUB_WORKSPACE/public/apps/deen-files" "Deen Files AAB • com.deenmate.deenfiles • release-signed"
+
+      - name: Stop Gradle daemons after build
+        if: always()
+        run: |
+          ./gradlew --stop || true
+
+      - name: Remove build outputs from runner
+        if: always()
+        run: |
+          rm -rf android/build/outputs
+          rm -rf "$GITHUB_WORKSPACE/public"
+          echo "Build outputs removed."
+

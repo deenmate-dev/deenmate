@@ -1,0 +1,411 @@
+name: R2 OTA Publish
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# Self-hosted over-the-air update (VPS runner only — no GitHub-hosted, no Expo
+# cloud, no VPS storage): bundle is signed and uploaded to Cloudflare R2.
+# Actions → R2 OTA Publish → Run workflow → type the message.
+# Policy: docs/OTA-POLICY.md allow/deny + pre-publish checklist are MANDATORY.
+# The kill-switch (admin → OTA section → ota_enabled) must be ON, or devices
+# will ignore the publish.
+
+# The last step commits deploy/r2-ota-log.json back to main (admin history).
+# Without this the default read-only GITHUB_TOKEN gets 403 and the log line
+# only lives on the runner until the next fetch+reset.
+permissions:
+  contents: write
+
+on:
+  workflow_dispatch:
+    inputs:
+      message:
+        description: "Update message (short BN/EN note, shows in admin history)"
+        required: true
+        type: string
+      allow_keyless:
+        description: "Publish with an empty app-key vault — only when the live API runs appkey_mode=off AND the installed APK is already keyless (parity, never a new hole)"
+        required: false
+        default: false
+        type: boolean
+      runtime:
+        description: "Optional runtimeVersion override (e.g. 2.9.9) — re-publish the same JS for an older APK line that shares the current native layer. Empty = app.json version"
+        required: false
+        type: string
+
+concurrency:
+  group: r2-ota
+  cancel-in-progress: false
+
+jobs:
+  publish-ota:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_OPTIONS: "--max-old-space-size=3072"
+
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: true
+          fetch-depth: 0
+
+      - name: Restore R2 OTA credentials from secrets
+        env:
+          R2_OTA_BUCKET: ${{ secrets.R2_OTA_BUCKET }}
+          R2_OTA_S3_ENDPOINT: ${{ secrets.R2_OTA_S3_ENDPOINT }}
+          R2_OTA_ACCESS_KEY_ID: ${{ secrets.R2_OTA_ACCESS_KEY_ID }}
+          R2_OTA_SECRET_ACCESS_KEY: ${{ secrets.R2_OTA_SECRET_ACCESS_KEY }}
+          R2_OTA_PUBLIC_BASE: ${{ secrets.R2_OTA_PUBLIC_BASE }}
+          OTA_SIGN_KEY: ${{ secrets.OTA_SIGN_KEY }}
+        run: |
+          set -e
+          mkdir -p secrets
+          if ! grep -q '^R2_OTA_SECRET_ACCESS_KEY=.' secrets/r2-ota.env 2>/dev/null; then
+            if [ -n "${R2_OTA_SECRET_ACCESS_KEY:-}" ]; then
+              umask 077
+              {
+                printf 'R2_OTA_BUCKET=%s\n' "$R2_OTA_BUCKET"
+                printf 'R2_OTA_S3_ENDPOINT=%s\n' "$R2_OTA_S3_ENDPOINT"
+                printf 'R2_OTA_ACCESS_KEY_ID=%s\n' "$R2_OTA_ACCESS_KEY_ID"
+                printf 'R2_OTA_SECRET_ACCESS_KEY=%s\n' "$R2_OTA_SECRET_ACCESS_KEY"
+                printf 'R2_OTA_PUBLIC_BASE=%s\n' "$R2_OTA_PUBLIC_BASE"
+              } > secrets/r2-ota.env
+              chmod 600 secrets/r2-ota.env
+              echo "wrote secrets/r2-ota.env from Actions secrets"
+            fi
+          fi
+          if [ -n "${OTA_SIGN_KEY:-}" ] && [ ! -s secrets/ota-sign.key ]; then
+            printf '%s' "$OTA_SIGN_KEY" > secrets/ota-sign.key
+            chmod 600 secrets/ota-sign.key
+            echo "restored secrets/ota-sign.key from OTA_SIGN_KEY secret"
+          fi
+          test -f secrets/r2-ota.env || { echo "FATAL: secrets/r2-ota.env missing after sync"; exit 1; }
+          grep -q '^R2_OTA_SECRET_ACCESS_KEY=.' secrets/r2-ota.env || { echo "FATAL: R2_OTA_* credentials missing (set R2_OTA_* secrets in the public shell repo)"; exit 1; }
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Node + pnpm + python deps on PATH
+        run: |
+          set -e
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable 2>/dev/null || true
+            corepack prepare pnpm@10.34.5 --activate 2>/dev/null || true
+          fi
+          command -v pnpm >/dev/null || { echo "::error::pnpm unavailable on the runner"; exit 1; }
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 cryptography 2>&1 | tail -2 || true
+          python3 -c "import boto3, cryptography; print('py-deps ok')"
+      - name: Install JS deps (fingerprint-skip when unchanged)
+        run: |
+          set -e
+          export PATH="$HOME/node22/bin:$PATH"
+          if ! command -v pnpm >/dev/null 2>&1; then
+            # prepare{} --activate alone does not write the shim; enable{} does.
+            corepack enable 2>/dev/null || true
+            corepack prepare pnpm@10.34.5 --activate 2>/dev/null || true
+          fi
+          command -v pnpm >/dev/null || { echo "::error::pnpm unavailable on the runner"; exit 1; }
+          cd "$GITHUB_WORKSPACE"/apps/deenmate-mobile
+          FP="$(sha256sum package.json pnpm-lock.yaml 2>/dev/null | sha256sum | cut -d' ' -f1)"
+          if [ "$FP" = "$(cat .ota-deps-fp 2>/dev/null || true)" ] && [ -d node_modules ]; then
+            echo "deps unchanged — install skipped"
+          else
+            pnpm install --frozen-lockfile --prefer-offline --config.verify-store-integrity=false 2>&1 | tail -n 3
+            echo "$FP" > .ota-deps-fp
+          fi
+
+      - name: Typecheck (tsc --noEmit — never publish a bundle that does not compile)
+        run: |
+          set -e
+          export PATH="$HOME/node22/bin:$PATH"
+          cd "$GITHUB_WORKSPACE"/apps/deenmate-mobile
+          # Incremental: the runner keeps its checkout + caches between runs, so
+          # a warm --tsBuildInfoFile turns a 2.5 min cold typecheck into ~15 s.
+          # tsc still re-checks every file whose content/mtime changed, so the
+          # gate is exactly as strict — it just skips what it already proved.
+          CACHE="$HOME/.cache/dm-ota-tsc"
+          mkdir -p "$CACHE"
+          npx tsc --noEmit --incremental --tsBuildInfoFile "$CACHE/tsconfig.tsbuildinfo"
+          echo "tsc clean"
+
+      - name: OTA compliance gate (PERMANENT — blocks policy violations)
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          echo "━━ docs/OTA-POLICY.md checklist (mandatory read) ━━"
+          sed -n '1,40p' docs/OTA-POLICY.md
+          echo "━━ ota-guard.sh (machine enforcement, no bypass) ━━"
+          bash scripts/ota-guard.sh
+
+      - name: Build .env (mirror expo-apk — empty env = unsigned/dead app)
+        working-directory: repo/apps/deenmate-mobile
+        env:
+          EXPO_HMAC_SECRET: ${{ secrets.EXPO_PUBLIC_HMAC_SECRET }}
+          EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+          EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID }}
+          EXPO_PUBLIC_ONESIGNAL_APP_ID: ${{ secrets.EXPO_PUBLIC_ONESIGNAL_APP_ID }}
+        run: |
+          set -e
+          # OTA bundles inline EXPO_PUBLIC_* exactly like APK builds. Without
+          # this step the bundle ships env-empty: build:? diagnostics, hidden
+          # Google button, unsigned API. Actions secrets win, VPS file fills
+          # the rest (same precedence as expo-apk.yml).
+          cp .env.example .env 2>/dev/null || touch .env
+          if [ -f "$HOME/.config/deenmate/expo.env" ]; then
+            while IFS='=' read -r k v; do
+              case "$k" in ''|\#*) continue;; esac
+              if grep -q "^${k}=" .env 2>/dev/null; then
+                sed -i "s|^${k}=.*|${k}=${v}|" .env
+              else
+                echo "${k}=${v}" >> .env
+              fi
+            done < "$HOME/.config/deenmate/expo.env"
+          fi
+          for v in EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID EXPO_PUBLIC_ONESIGNAL_APP_ID; do
+            cur="$(eval echo \"\$$v\")"
+            if [ -n "$cur" ]; then
+              if grep -q "^${v}=" .env 2>/dev/null; then
+                sed -i "s|^${v}=.*|${v}=${cur}|" .env
+              else
+                echo "${v}=${cur}" >> .env
+              fi
+            fi
+          done
+          if [ -n "${EXPO_HMAC_SECRET:-}" ]; then
+            if grep -q "^EXPO_PUBLIC_HMAC_SECRET=" .env 2>/dev/null; then
+              sed -i "s|^EXPO_PUBLIC_HMAC_SECRET=.*|EXPO_PUBLIC_HMAC_SECRET=${EXPO_HMAC_SECRET}|" .env
+            else
+              echo "EXPO_PUBLIC_HMAC_SECRET=${EXPO_HMAC_SECRET}" >> .env
+            fi
+          fi
+          if grep -q '^EXPO_PUBLIC_GIT_SHA=' .env 2>/dev/null; then
+            sed -i "s|^EXPO_PUBLIC_GIT_SHA=.*|EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}|" .env
+          else
+            echo "EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}" >> .env
+          fi
+          echo ".env ready ($(wc -l < .env) lines)"
+          grep -c '^EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=.\{10,\}' .env >/dev/null && echo "google-id: present" || echo "WARN: google-id missing (button will hide)"
+
+      - name: Warm Metro cache (deps-fingerprinted, auto-invalidates)
+        run: |
+          set -e
+          export PATH="$HOME/node22/bin:$PATH"
+          cd "$GITHUB_WORKSPACE"/apps/deenmate-mobile
+          # Transform cache keyed by deps + env, WITHOUT the per-commit lines.
+          # Metro/Expo SDK 57 inject EXPO_PUBLIC_* at SERIALIZATION time (see
+          # @expo/metro-config serializer/environmentVariableSerializerPlugin),
+          # so the git SHA never invalidates a transform — hashing it here used
+          # to hand every publish a brand-new empty cache (264 s cold bundle
+          # instead of a warm one).
+          ENV_STABLE="$(grep -vE '^(EXPO_PUBLIC_GIT_SHA|EXPO_PUBLIC_BUILD_ID)=' .env 2>/dev/null || true)"
+          FP="$( { cat package.json pnpm-lock.yaml 2>/dev/null; printf '%s' "$ENV_STABLE"; } | sha256sum | cut -d' ' -f1)"
+          echo "METRO_TMP=$HOME/.metro-cache/$FP" >> "$GITHUB_ENV"
+          mkdir -p "$HOME/.metro-cache/$FP"
+          echo "metro cache dir: $HOME/.metro-cache/$FP ($(du -sh "$HOME/.metro-cache/$FP" 2>/dev/null | cut -f1) warm)"
+          # Prune caches older than 14 days (disk guard).
+          find "$HOME/.metro-cache" -maxdepth 1 -mindepth 1 -mtime +14 -exec rm -rf {} + 2>/dev/null || true
+
+      - name: Bake app-key vault (keyless bundle = site-wide 401 — NEVER skip)
+        working-directory: repo/apps/deenmate-mobile
+        env:
+          # Optional repo-secret fallback for the VPS-resident key store —
+          # set these two (and optionally the standby pair) in
+          # repo Settings → Secrets and variables → Actions instead of
+          # editing the runner. Falls back to ./.env → DB auto-fetch below.
+          EXPO_PUBLIC_DM_APP_KEY: ${{ secrets.DM_APP_KEY }}
+          EXPO_PUBLIC_DM_APP_SECRET: ${{ secrets.DM_APP_SECRET }}
+          EXPO_PUBLIC_DM_APP_STANDBY_KEY: ${{ secrets.DM_APP_STANDBY_KEY }}
+          EXPO_PUBLIC_DM_APP_STANDBY_SECRET: ${{ secrets.DM_APP_STANDBY_SECRET }}
+        run: |
+          set -e
+          export PATH="$HOME/node22/bin:$PATH"
+          # The app reads X-API-Key pairs from src/lib/appkey.vault.ts, NOT
+          # from env at runtime. expo-apk.yml bakes it; OTA must too, or the
+          # bundle ships keyless and every authenticated call 401s.
+          # --require 1 fails closed when no usable pair is in env.
+          # .env.example ships these four as EMPTY lines; a plain
+          # `set -a; . ./.env` would wipe the repo-secrets injected above.
+          # Strip exactly those four lines and source the rest.
+          RTMP="${RUNNER_TEMP:-${TMPDIR:-/tmp}}"
+          grep -v -E '^EXPO_PUBLIC_DM_APP_(KEY|SECRET|STANDBY_KEY|STANDBY_SECRET)=' ./.env > "$RTMP/dm_env_clean" 2>/dev/null || cp ./.env "$RTMP/dm_env_clean"
+          set -a
+          . "$RTMP/dm_env_clean"
+          set +a
+          rm -f "$RTMP/dm_env_clean"
+          # AUTO (VPS self-hosted runner only): same DB-first key resolution as
+          # expo-apk.yml. The OTA repo checkout has no EXPO_PUBLIC_DM_APP_* in
+          # .env, so without this every publish died on the fail-closed guard —
+          # and the only alternative would be shipping a keyless bundle, which
+          # breaks every authenticated call (docs/APPKEY_RULE.md rule 4/5).
+          if [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ] || [ -z "${EXPO_PUBLIC_DM_APP_SECRET:-}" ]; then
+            DBPASS="$(cat "$HOME/.config/deenmate/dbpass" 2>/dev/null | tr -d ' \r\n')"
+            if [ -z "$DBPASS" ]; then
+              DBPASS="$(grep '^DB_PASSWORD=' /root/your-deen-guide/.env.docker 2>/dev/null | cut -d= -f2-)"
+            fi
+            # SQL runner: docker exec (old topology) when the container exists,
+            # otherwise native aaPanel MySQL over the local socket as dm_bakery.
+            run_sql() {
+              if docker ps --format '{{.Names}}' 2>/dev/null | grep -qx 'deenmate-db-1'; then
+                MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "$1" 2>/dev/null
+              elif [ -S /tmp/mysql.sock ]; then
+                mysql --socket=/tmp/mysql.sock -udm_bakery -p"$DBPASS" deenmate -N -e "$1" 2>/dev/null
+              fi
+            }
+            if [ -n "$DBPASS" ]; then
+              PID="$(run_sql "SELECT option_value FROM deenmate.system_options WHERE option_name='web_appkey_primary_id';" | tr -d ' \r\n')"
+              SID="$(run_sql "SELECT option_value FROM deenmate.system_options WHERE option_name='web_appkey_standby_id';" | tr -d ' \r\n')"
+              if [ -n "$PID" ] && [ "$PID" != "0" ]; then
+                ROW="$(run_sql "SELECT CONCAT(key_plain,'||',secret) FROM deenmate.app_keys WHERE id=${PID} AND is_active=1;" | tr -d '\r\n')"
+                K="${ROW%%||*}"; S="${ROW##*||}"
+                if [ -n "$K" ] && [ "$K" != "$ROW" ]; then
+                  [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ] && export EXPO_PUBLIC_DM_APP_KEY="$K"
+                  [ -z "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] && [ -n "$S" ] && export EXPO_PUBLIC_DM_APP_SECRET="$S"
+                  echo "MS App-Key: auto from DB primary id=${PID} (value hidden)"
+                fi
+              fi
+              if [ -n "$SID" ] && [ "$SID" != "0" ] && [ "$SID" != "$PID" ]; then
+                SROW="$(run_sql "SELECT CONCAT(key_plain,'||',secret) FROM deenmate.app_keys WHERE id=${SID} AND is_active=1;" | tr -d '\r\n')"
+                SK="${SROW%%||*}"; SS="${SROW##*||}"
+                if [ -n "$SK" ] && [ "$SK" != "$SROW" ]; then
+                  [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ] && export EXPO_PUBLIC_DM_APP_STANDBY_KEY="$SK"
+                  [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_SECRET:-}" ] && [ -n "$SS" ] && export EXPO_PUBLIC_DM_APP_STANDBY_SECRET="$SS"
+                  echo "MS Standby-Key: auto from DB standby id=${SID} (value hidden)"
+                fi
+              fi
+            else
+              echo "MS App-Key: DB unreachable — .env cannot supply a key, publish will fail closed"
+            fi
+          fi
+          # --out is repo-relative (the script joins it onto its own
+          # scripts/ dir), exactly like expo-apk.yml does.
+          REQ=1
+          if [ "${{ inputs.allow_keyless }}" = "true" ]; then
+            REQ=0
+            echo "allow_keyless=true — empty vault on purpose (live appkey_mode=off, installed APK keyless)"
+          fi
+          node ../../scripts/mskey-vault.cjs --out apps/deenmate-mobile/src/lib/appkey.vault.ts --prefix EXPO_PUBLIC_DM_APP --require "$REQ"
+          # Baked keys stay local: the publish-log commit below only stages
+          # deploy/r2-ota-log.json, and the next run starts with fetch+reset.
+
+      - name: Resolve runtime + compatible fan-out targets
+        env:
+          RUNTIME_OVERRIDE: ${{ inputs.runtime }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          RUNTIME="$(python3 -c "import json;print(json.load(open('apps/deenmate-mobile/app.json'))['expo']['version'])")"
+          # Older APK lines need the same JS under THEIR runtimeVersion (expo
+          # compares the request header, so android/<runtime>/manifest is a
+          # separate object per version). Only publish to a runtime whose
+          # native layer matches the current one — same deps, same lockfile,
+          # same plugins/permissions, same local native modules — otherwise the
+          # bundle cannot load there and the device needs a fresh APK.
+          if [ -n "${RUNTIME_OVERRIDE:-}" ]; then
+            echo "$RUNTIME_OVERRIDE" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
+              || { echo "::error::invalid runtime override (expected x.y.z): $RUNTIME_OVERRIDE"; exit 1; }
+            echo "runtime override → $RUNTIME_OVERRIDE (app.json says $RUNTIME)"
+            RUNTIME="$RUNTIME_OVERRIDE"
+          fi
+          echo "OTA_RUNTIME=$RUNTIME" >> "$GITHUB_ENV"
+          # Fan-out targets come from git history, not a hand-kept list: every
+          # shipped version whose native fingerprint equals this tree can run
+          # this exact bundle, so ONE publish keeps all of them updated.
+          python3 scripts/ota-compatible-runtimes.py --current "$RUNTIME" --json \
+            | tee ota-targets.json
+          TARGETS="$(python3 -c "import json;print(' '.join(json.load(open('ota-targets.json'))['targets']))")"
+          [ -n "$TARGETS" ] || { echo "::error::no OTA target resolved"; exit 1; }
+          echo "OTA_TARGETS=$TARGETS" >> "$GITHUB_ENV"
+          echo "fan-out targets: $TARGETS"
+
+      - name: Resolve release notes (mandatory changelog)
+        # docs/CHANGELOG-RULE.md — an OTA without release notes is a blind
+        # update, so this step is fatal when deploy/changelog.json has nothing
+        # user-facing to say.
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/changelog.py check --base "origin/main" || true
+          python3 scripts/changelog.py notes > "$RUNNER_TEMP/ota-notes.json"
+          python3 - "$RUNNER_TEMP/ota-notes.json" <<'PY'
+          import json, sys
+          d = json.load(open(sys.argv[1], encoding="utf-8"))
+          items = d.get("items") or []
+          if not items:
+              raise SystemExit("FATAL: no release notes in deploy/changelog.json — add an entry (docs/CHANGELOG-RULE.md)")
+          print(f"notes: {d.get('id')} · {len(items)} item(s) · {d.get('titleEn') or d.get('titleBn')}")
+          PY
+
+      - name: Publish to R2 (live export + sign + upload logs below)
+        run: |
+          set -e
+          export PATH="$HOME/node22/bin:$PATH"
+          export TMPDIR="${METRO_TMP:-/tmp}"
+          cd "$GITHUB_WORKSPACE"
+          RUNTIME="$OTA_RUNTIME"
+          PUB="$(grep '^R2_OTA_PUBLIC_BASE=' secrets/r2-ota.env | cut -d= -f2- | tr -d ' \t\r\n')"
+          [ -n "$PUB" ] || { echo "FATAL: R2_OTA_PUBLIC_BASE missing in secrets/r2-ota.env"; exit 1; }
+          echo "runtime=$RUNTIME base=$PUB targets=$OTA_TARGETS"
+          # The manifest now advertises metadata.git_sha, and the app compares
+          # it to the SHA baked into the running bundle to stay silent when
+          # both sides are the same code. That claim must be TRUE: if the tree
+          # carried untracked/modified sources into the export, the published
+          # SHA would not describe the bundle the phone downloads. Everything
+          # except the locally-baked vault + export output must be clean.
+          DIRTY="$(git status --porcelain -- apps/deenmate-mobile \
+            | grep -vE 'src/lib/appkey\.vault\.ts$|/dist/|/\.expo/|/\.ota-deps-fp$' || true)"
+          if [ -n "$DIRTY" ]; then
+            echo "FATAL: working tree not clean — published git_sha would not match the bundle:"
+            echo "$DIRTY"
+            exit 1
+          fi
+          python3 scripts/r2-ota-publish.py --expo-dir apps/deenmate-mobile \
+            --runtime "$RUNTIME" --public-base "$PUB" \
+            --git-sha "${GITHUB_SHA}" \
+            --notes-file "$RUNNER_TEMP/ota-notes.json" \
+            --message "${{ inputs.message }}"
+          # Fan-out: same exported bundle + same signature under every
+          # runtimeVersion whose native layer is identical (computed above from
+          # git history). No re-export, so this only costs the upload — and the
+          # runtimes have nothing to do with each other, so they run in
+          # parallel. Each one uploads its own android/<runtime>/ prefix; the
+          # publish log append is file-locked, so no entry is lost.
+          PIDS=""
+          for RT in $OTA_TARGETS; do
+            [ "$RT" = "$RUNTIME" ] && continue
+            echo "▶ fan-out → runtime $RT (same bundle, no re-export)"
+            R2_UPLOAD_WORKERS="${R2_FANOUT_WORKERS:-8}" \
+              python3 scripts/r2-ota-publish.py --expo-dir apps/deenmate-mobile \
+                --runtime "$RT" --public-base "$PUB" \
+                --git-sha "${GITHUB_SHA}" \
+                --notes-file "$RUNNER_TEMP/ota-notes.json" \
+                --message "${{ inputs.message }}" --skip-export &
+            PIDS="$PIDS $!"
+          done
+          FAIL=0
+          for PID in $PIDS; do
+            wait "$PID" || FAIL=1
+          done
+          [ "$FAIL" = 0 ] || { echo "::error::one or more runtime fan-outs failed"; exit 1; }
+          echo "✅ fan-out complete: $OTA_TARGETS"
+
+      - name: Push publish log (admin panel history)
+        run: |
+          set -e
+          TOK="${GH_TOKEN:-}"
+          if [ -z "$TOK" ] && [ -f "$HOME/.config/deenmate/github-token" ]; then
+            TOK="$(cat "$HOME/.config/deenmate/github-token" | tr -d ' \t\r\n')"
+          fi
+          git add deploy/r2-ota-log.json
+          git -c user.name="deenmate-ota" -c user.email="ota@deenmate.com" commit -m "chore(ota): R2 publish log — ${{ inputs.message }}" || echo "nothing to commit"
+          git push "https://x-access-token:${TOK}@github.com/deenmate-dev/deenmate-source.git" HEAD:main 2>&1 | tail -1 || echo "push skipped (read-only token?)"
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_PAT }}
+

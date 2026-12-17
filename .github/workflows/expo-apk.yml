@@ -1,0 +1,789 @@
+name: Expo APK (Fast)
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# দ্রুত native Expo (apps/deenmate-mobile/) APK বিল্ড — সম্পূর্ণ self-hosted (VPS) রানারে।
+# GitHub Actions storage/artifacts ব্যবহার না (কোটা নেই); APK সরাসরি পড়ে
+#   https://deenmate.com/apps/expo/deenmate.apk   (+ deenmate.json, deenmate.sha)
+#
+# গতি-নকশা:
+#   - self-hosted VPS রানার → ~/.gradle + ~/.npm ক্যাশ রান-থেকে-রান গরম থাকে
+#   - release build + universal ABI (arm64-v8a,armeabi-v7a,x86_64) → সব Android ডিভাইসে চলবে
+#     (একটাই ABI দিলে বাকি আর্কিটেকচারের ফোনে Play Store "isn't compatible" বলে)
+#   - সর্বোচ্চ 3 মিনিট TARGET গরম ক্যাশে; প্রথম (cold) রান ~10-20 মিনিট
+#     (গ্র্যাডল ডিপেন্ডেন্সি প্রথমবার নামে) — তারপর থেকে fast.
+#
+# আগে একবার: "VPS Android SDK Setup" (workflow_dispatch) চালানো থাকা লাগবে
+# (Java 21 ~/jdk-21 + Android SDK ~/android-sdk + Node 22 ~/node22)।
+
+on:
+  # Auto-build ON (2026-11-13): the main app build now lands in Telegram by
+  # itself. Push any [skip apk] marker in the commit message to skip a build
+  # (docs/config-only changes), exactly like the other APK workflows.
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: 'ABI — universal (arm64-v8a+armeabi-v7a+x86_64) = সব ফোন+এমুলেটর, Play-এর জন্য ডিফল্ট; একটাই ABI = দ্রুত টেস্ট বিল্ড'
+        type: choice
+        default: arm64-v8a,armeabi-v7a,x86_64
+        options:
+          - arm64-v8a,armeabi-v7a,x86_64
+          - arm64-v8a
+          - x86_64
+          - armeabi-v7a
+      mode:
+        description: 'final = APK + AAB + full verify (Play Console) | test = শুধু APK, দ্রুত (~১২ মিনিট, Play-এর জন্য নয়)'
+        type: choice
+        default: final
+        options:
+          - test
+          - final
+      dm_app_key:
+        description: 'MS App-Key (dm_live_…) — এখানে বসালে build-এ auto inject হবে (খালি = key ছাড়া build)'
+        required: false
+        default: ''
+      dm_app_secret:
+        description: 'MS App-Secret (key-এর জোড়া) — HMAC signing-এর জন্য'
+        required: false
+        default: ''
+      dm_app_standby_key:
+        description: 'Standby App-Key — leak হলে rebuild ছাড়া instant rotation (ঐচ্ছিক)'
+        required: false
+        default: ''
+      dm_app_standby_secret:
+        description: 'Standby App-Secret (ঐচ্ছিক)'
+        required: false
+        default: ''
+
+concurrency:
+  group: expo-apk
+  cancel-in-progress: true
+
+jobs:
+  build-expo-apk:
+    runs-on: ubuntu-latest
+    # [skip apk] in the commit message skips the whole build (docs/config-only pushes).
+    if: ${{ !contains(github.event.head_commit.message, '[skip apk]') }}
+    timeout-minutes: 120
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+
+    steps:
+      # NOTE: ইচ্ছাকৃতভাবে actions/checkout@v4 নয় — প্রতি job-এ codeload থেকে
+      # action archive ডাউনলোডে GitHub 429 (rate-limit) এ রান fail হচ্ছিল।
+      # plain git clone → কোনো marketplace action ডাউনলোডই নেই।
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Safe-area guard (no double top inset)
+        run: bash scripts/check-safe-area.sh
+
+      # google-services.json is gitignored (secret) — restore from Actions
+      # secret so fresh prebuilds don't ENOENT-crash. Absent secret =
+      # prebuild uses the warm android/ dir (Google button hides in-app).
+      - name: Restore google-services.json (prebuild needs it)
+        working-directory: apps/deenmate-mobile
+        env:
+          GSA_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "${GSA_JSON:-}" ]; then
+            printf '%s' "$GSA_JSON" > google-services.json
+            echo "google-services.json restored ($(wc -c < google-services.json) bytes)"
+          else
+            echo "WARN: GOOGLE_SERVICES_JSON secret missing — fresh prebuild will fail"
+          fi
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Install pnpm (GitHub-hosted)
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable 2>/dev/null || true
+            corepack prepare pnpm@10 --activate 2>/dev/null || npm install -g pnpm@10 --no-audit --no-fund
+          fi
+          pnpm config set store-dir "$HOME/.pnpm-store" --global || true
+          mkdir -p "$HOME/.pnpm-store"
+          echo "pnpm: $(pnpm -v) | store: $HOME/.pnpm-store"
+      - name: Check Android SDK
+        run: |
+          if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ] || [ ! -d "$ANDROID_HOME/platforms/android-36" ]; then
+            echo "Android SDK missing — আগে 'VPS Android SDK Setup' workflow চালাও"
+            exit 1
+          fi
+          df -h ~ | tail -1
+
+      # PERMANENT RULE (user decision 2026-09-10): NO auto-bump — every build
+      # ships the exact committed version from apps/deenmate-mobile/app.json.
+      # New version? Bump first: bash scripts/bump-version.sh … → commit → push.
+      - name: Use committed version (no auto-bump)
+        run: |
+          python3 -c "import json;d=json.load(open('apps/deenmate-mobile/app.json'));print('building',d['expo']['version'],'code',d['expo']['android']['versionCode'])"
+          VER=$(python3 -c "import json;print(json.load(open('apps/deenmate-mobile/app.json'))['expo']['version'])")
+          CODE=$(python3 -c "import json;print(json.load(open('apps/deenmate-mobile/app.json'))['expo']['android']['versionCode'])")
+          echo "CACHE_KEY=${SOURCE_HASH}-${VER}-${CODE}-${{ inputs.abi || 'arm64-v8a,armeabi-v7a,x86_64' }}-${{ inputs.mode || 'final' }}" >> "$GITHUB_ENV"
+          echo "cache key: $CACHE_KEY"
+
+      - name: Bake timeline release SHA (for Deenmate timeline apps updater)
+        run: |
+          # write-only-if-changed: same SHA rewrite would bust Metro cache
+          NEW_SHA="{\"release\":\"${GITHUB_SHA}\"}"
+          if [ -f apps/deenmate-mobile/assets/release.json ] && [ "$(cat apps/deenmate-mobile/assets/release.json)" = "$NEW_SHA" ]; then
+            echo "release SHA unchanged — keeping file (warm cache intact)"
+          else
+            echo "$NEW_SHA" > apps/deenmate-mobile/assets/release.json
+            echo "timeline SHA baked: $(cat apps/deenmate-mobile/assets/release.json)"
+          fi
+
+      - name: Inject app .env (Google IDs + secrets from VPS-local file)
+        working-directory: apps/deenmate-mobile
+        env:
+          EXPO_HMAC_SECRET: ${{ secrets.EXPO_PUBLIC_HMAC_SECRET }}
+          EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
+          EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID }}
+          EXPO_PUBLIC_ONESIGNAL_APP_ID: ${{ secrets.EXPO_PUBLIC_ONESIGNAL_APP_ID }}
+        run: |
+          set -e
+          # EXPO_PUBLIC_* inlines at build time; .env never committed, so each
+          # run rebuilds it from ~/.config/deenmate/expo.env (created once on VPS).
+          # Google IDs: Actions secret wins, VPS-file fallback (deenmessage-apk.yml parity).
+          cp .env.example .env 2>/dev/null || touch .env
+          if [ -f "$HOME/.config/deenmate/expo.env" ]; then
+            # Update-modal fix: release.json never lands in the hermes bundle,
+            # so the app always reported null and hard-blocked. EXPO_PUBLIC_*
+            # inlines into JS at build time — guaranteed present.
+            grep -q '^EXPO_PUBLIC_GIT_SHA=' .env 2>/dev/null && sed -i "s|^EXPO_PUBLIC_GIT_SHA=.*|EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}|" .env || echo "EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}" >> .env
+            while IFS='=' read -r k v; do
+              case "$k" in ''|\#*) continue;; esac
+              if grep -q "^${k}=" .env 2>/dev/null; then
+                sed -i "s|^${k}=.*|${k}=${v}|" .env
+              else
+                echo "${k}=${v}" >> .env
+              fi
+            done < "$HOME/.config/deenmate/expo.env"
+            echo ".env injected ($(wc -l < .env) lines)"
+          else
+            grep -q '^EXPO_PUBLIC_GIT_SHA=' .env 2>/dev/null && sed -i "s|^EXPO_PUBLIC_GIT_SHA=.*|EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}|" .env || echo "EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}" >> .env
+            echo "WARN: ~/.config/deenmate/expo.env missing — using Actions secrets + .env.example fallback"
+          fi
+          # HMAC signing secret: Actions secret wins (VPS-file fallback above).
+          # Without a 16+ char secret the app ships unsigned and hard-mode API 401s.
+          if [ -n "${EXPO_HMAC_SECRET:-}" ]; then
+            if grep -q "^EXPO_PUBLIC_HMAC_SECRET=" .env 2>/dev/null; then
+              sed -i "s|^EXPO_PUBLIC_HMAC_SECRET=.*|EXPO_PUBLIC_HMAC_SECRET=${EXPO_HMAC_SECRET}|" .env
+            else
+              echo "EXPO_PUBLIC_HMAC_SECRET=${EXPO_HMAC_SECRET}" >> .env
+            fi
+            echo "HMAC secret injected from Actions secret (${#EXPO_HMAC_SECRET} chars)"
+          elif grep -q "^EXPO_PUBLIC_HMAC_SECRET=.\{16,\}" .env 2>/dev/null; then
+            echo "HMAC secret present from VPS expo.env"
+          else
+            echo "WARN: no HMAC secret — app will ship unsigned (soft-mode only)"
+          fi
+          # Google Sign-In IDs (EXPO_PUBLIC_* inlines at build time; button hides when empty).
+          # Primary: GitHub secrets; fallback: VPS-local ~/.config/deenmate/expo.env (deenmessage-apk.yml parity).
+          GWEB="${EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID:-}"
+          GAND="${EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID:-}"
+          if [ -f "$HOME/.config/deenmate/expo.env" ]; then
+            for k in EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID; do
+              v=$(sed -nE "s/^${k}=(.*)/\1/p" "$HOME/.config/deenmate/expo.env" | head -n1 | tr -d ' \t\r\n')
+              if [ -n "$v" ]; then
+                if [ "$k" = "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID" ] && [ -z "$GWEB" ]; then GWEB="$v"; fi
+                if [ "$k" = "EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID" ] && [ -z "$GAND" ]; then GAND="$v"; fi
+              fi
+            done
+          fi
+          if [ -n "$GWEB" ]; then
+            if grep -q "^EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=" .env 2>/dev/null; then
+              sed -i "s|^EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=.*|EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=${GWEB}|" .env
+            else
+              echo "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=${GWEB}" >> .env
+            fi
+            echo "Google web client ID injected"
+          fi
+          if [ -n "$GAND" ]; then
+            if grep -q "^EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID=" .env 2>/dev/null; then
+              sed -i "s|^EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID=.*|EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID=${GAND}|" .env
+            else
+              echo "EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID=${GAND}" >> .env
+            fi
+          fi
+          if [ -z "$GWEB" ]; then echo "WARN: no Google web client ID — Google button will hide"; fi
+          # OneSignal public App ID (EXPO_PUBLIC_* inlines at build time).
+          # OneSignal is the PRIMARY push path; when it is empty the app stays
+          # on FCM only — nothing breaks. The REST API key is a server secret
+          # (Admin → Push panel), never baked into the app.
+          OSID="${EXPO_PUBLIC_ONESIGNAL_APP_ID:-}"
+          if [ -f "$HOME/.config/deenmate/expo.env" ] && [ -z "$OSID" ]; then
+            OSID=$(sed -nE 's/^EXPO_PUBLIC_ONESIGNAL_APP_ID=(.*)/\1/p' "$HOME/.config/deenmate/expo.env" | head -n1 | tr -d ' \t\r\n')
+          fi
+          if [ -n "$OSID" ]; then
+            if grep -q '^EXPO_PUBLIC_ONESIGNAL_APP_ID=' .env 2>/dev/null; then
+              sed -i "s|^EXPO_PUBLIC_ONESIGNAL_APP_ID=.*|EXPO_PUBLIC_ONESIGNAL_APP_ID=${OSID}|" .env
+            else
+              echo "EXPO_PUBLIC_ONESIGNAL_APP_ID=${OSID}" >> .env
+            fi
+            echo "OneSignal App ID injected"
+          else
+            echo "WARN: no OneSignal App ID — OneSignal disabled, FCM only"
+          fi
+          # Export to shell env (CRITICAL): gradle's release bundle runs plain
+          # `react-native bundle` with NO dotenv, so babel inlines ONLY vars
+          # present in the process env. .env file alone NEVER reaches the
+          # bundle — without this every EXPO_PUBLIC_* bakes as empty and the
+          # app silently falls back (Google button hides, HMAC unsigned).
+          while IFS='=' read -r k v; do
+            case "$k" in
+              EXPO_PUBLIC_*)
+                v="$(printf '%s' "$v" | tr -d '\r')"
+                if [ -n "$v" ]; then echo "${k}=${v}" >> "$GITHUB_ENV"; fi
+                ;;
+            esac
+          done < .env
+          echo "env exported to build shell (bundle will bake real values)"
+
+      # ONE-TIME repair for a broken runner workspace (2026-11): a past
+      # fallback wipe deleted third-party codegen output
+      # (node_modules/<pkg>/android/build/generated/...), so cmake
+      # autolinking referenced non-existent directories (CXX1429) — every
+      # build then failed at configureCMakeRelWithDebInfo. Only a fresh
+      # install + fresh prebuild recreates everything. The marker lives in
+      # the runner's $HOME so this runs exactly once; afterwards builds are
+      # warm again like before.
+      - name: One-time native-state repair (cold rebuild once)
+        working-directory: apps/deenmate-mobile
+        run: |
+          if [ ! -f "$HOME/.deenmate-native-repair-done" ]; then
+            echo "one-time native repair: removing stale node_modules + android/ (fresh install + fresh prebuild)"
+            rm -rf node_modules android
+            touch "$HOME/.deenmate-native-repair-done"
+          else
+            echo "native repair already done — keeping warm workspace"
+          fi
+
+      - name: Install mobile deps (pnpm, warm store → fast)
+        working-directory: apps/deenmate-mobile
+        run: |
+          if [ "${SKIP_BUILD:-0}" = "1" ]; then
+            echo "cached build - skipping this step"
+            exit 0
+          fi
+          # verify-store-integrity stays ON: a corrupt warm store re-downloads
+          # instead of ENOENT-crashing mid-copy. One self-heal retry.
+          pnpm install --frozen-lockfile --prefer-offline || (pnpm store prune && pnpm install --frozen-lockfile --prefer-offline)
+          # Incremental tsc: buildinfo lives OUTSIDE the repo (git clean would
+          # delete it) — first run is full, warm runs only recheck changes.
+          mkdir -p "$HOME/.cache"
+          pnpm exec tsc --noEmit --incremental --tsBuildInfoFile "$HOME/.cache/deenmate-tsconfig.tsbuildinfo"
+          echo "tsc OK"
+
+      - name: Bake App-Key vault (obfuscated, no plaintext in bundle)
+        working-directory: apps/deenmate-mobile
+        env:
+          EXPO_PUBLIC_DM_APP_KEY: ${{ inputs.dm_app_key }}
+          EXPO_PUBLIC_DM_APP_SECRET: ${{ inputs.dm_app_secret }}
+          EXPO_PUBLIC_DM_APP_STANDBY_KEY: ${{ inputs.dm_app_standby_key }}
+          EXPO_PUBLIC_DM_APP_STANDBY_SECRET: ${{ inputs.dm_app_standby_secret }}
+        run: |
+          set -e
+          # Workflow inputs win; VPS .env values fill the gaps (local dev parity).
+          for v in DM_APP_KEY DM_APP_SECRET DM_APP_STANDBY_KEY DM_APP_STANDBY_SECRET; do
+            cur="$(eval echo \"\$EXPO_PUBLIC_$v\")"
+            if [ -z "$cur" ] && [ -f .env ]; then
+              val="$(grep "^EXPO_PUBLIC_${v}=" .env 2>/dev/null | cut -d= -f2- | tr -d ' \t\r\n')"
+              if [ -n "$val" ]; then export "EXPO_PUBLIC_${v}=$val"; fi
+            fi
+          done
+          # AUTO (VPS self-hosted runner only): website primary/standby keys
+          # from the local DB — push builds bake keys with zero manual input.
+          # Precedence: workflow inputs > .env > DB. Secrets never echoed.
+          if [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ] || [ -z "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] || [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ]; then
+            # Runner runs as github-runner: /root is unreadable, so creds live
+            # in the runner-owned dbpass file (created once on VPS).
+            DBPASS="$(cat $HOME/.config/deenmate/dbpass 2>/dev/null | tr -d ' \r\n')"
+            if [ -z "$DBPASS" ]; then
+              DBPASS="$(grep '^DB_PASSWORD=' /root/your-deen-guide/.env.docker 2>/dev/null | cut -d= -f2-)"
+            fi
+            if [ -n "$DBPASS" ]; then
+              PID="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT option_value FROM deenmate.system_options WHERE option_name='web_appkey_primary_id';" 2>/dev/null | tr -d ' \r\n')"
+              SID="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT option_value FROM deenmate.system_options WHERE option_name='web_appkey_standby_id';" 2>/dev/null | tr -d ' \r\n')"
+              if [ -n "$PID" ] && [ "$PID" != "0" ]; then
+                ROW="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT CONCAT(key_plain,'||',secret) FROM deenmate.app_keys WHERE id=${PID} AND is_active=1;" 2>/dev/null | tr -d '\r\n')"
+                K="${ROW%%||*}"; S="${ROW##*||}"
+                if [ -n "$K" ] && [ "$K" != "$ROW" ]; then
+                  [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ] && export EXPO_PUBLIC_DM_APP_KEY="$K"
+                  [ -z "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] && [ -n "$S" ] && export EXPO_PUBLIC_DM_APP_SECRET="$S"
+                  echo "MS App-Key: auto from DB primary id=${PID} (value hidden)"
+                fi
+              fi
+              if [ -n "$SID" ] && [ "$SID" != "0" ] && [ "$SID" != "$PID" ]; then
+                SROW="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT CONCAT(key_plain,'||',secret) FROM deenmate.app_keys WHERE id=${SID} AND is_active=1;" 2>/dev/null | tr -d '\r\n')"
+                SK="${SROW%%||*}"; SS="${SROW##*||}"
+                if [ -n "$SK" ] && [ "$SK" != "$SROW" ]; then
+                  [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ] && export EXPO_PUBLIC_DM_APP_STANDBY_KEY="$SK"
+                  [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_SECRET:-}" ] && [ -n "$SS" ] && export EXPO_PUBLIC_DM_APP_STANDBY_SECRET="$SS"
+                  echo "MS Standby-Key: auto from DB standby id=${SID} (value hidden)"
+                fi
+              fi
+            else
+              echo "MS App-Key: DB unreachable — manual inputs/.env needed"
+            fi
+          fi
+          node ../../scripts/mskey-vault.cjs --out apps/deenmate-mobile/src/lib/appkey.vault.ts --prefix EXPO_PUBLIC_DM_APP
+          if [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ]; then
+            echo "MS App-Key: MISSING — enforcement ON থাকলে এই build API 401 পাবে"
+          else
+            echo "MS App-Key: baked into this build (value hidden)"
+            [ -n "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] && echo "MS App-Secret: HMAC signing ON" || echo "MS App-Secret: missing — key-only build"
+            [ -n "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ] && echo "MS Standby-Key: baked (instant rotation ready)" || echo "MS Standby-Key: missing — rotation will need a rebuild"
+          fi
+
+      - name: Generate native android project (only when config/deps changed — keeps CMake hot)
+        working-directory: apps/deenmate-mobile
+        env:
+          CI: '1'
+        run: |
+          set -e
+          if [ "${SKIP_BUILD:-0}" = "1" ]; then
+            echo "cached build - skipping this step"
+            exit 0
+          fi
+          FPH="$HOME/.expo-prebuild-fp"
+          # Fingerprint covers ONLY native-affecting inputs: config + deps +
+          # config-plugins + the asset files app.json actually references
+          # (icon/splash/notification/adaptive icons). Bundled require()
+          # assets (lottie/images/audio) ride the JS bundle and must NOT
+          # trigger a full prebuild — otherwise every content push pays a
+          # ~20min native rebuild (this was the every-build-slow cause).
+          # A plugin-only change once sailed through with a stale manifest
+          # and broke the build — plugins/*.js stays hashed, never again.
+          # release.json holds the per-run GITHUB_SHA — exclude it or the
+          # fingerprint churns every run (prebuild + full native rebuild).
+          APP_REFS=$(python3 - <<'PY'
+          import json
+          try:
+              d = json.load(open('app.json'))['expo']
+          except Exception:
+              print('');
+              raise SystemExit
+          out = set()
+          def add(v):
+              if isinstance(v, str) and v.startswith('./assets/'):
+                  out.add(v)
+          def walk(v):
+              if isinstance(v, str):
+                  add(v)
+              elif isinstance(v, list):
+                  for x in v:
+                      walk(x)
+              elif isinstance(v, dict):
+                  for x in v.values():
+                      walk(x)
+          walk(d.get('icon'))
+          walk(d.get('splash'))
+          walk(d.get('notification'))
+          walk(d.get('ios'))
+          walk(d.get('android'))
+          walk(d.get('web'))
+          walk(d.get('plugins'))
+          print(' '.join(sorted(out)))
+          PY
+          )
+          # NOTE: modules/** (local native code) is hashed too — otherwise a
+          # native-only push skips prebuild and the APK ships WITHOUT the
+          # new module (settings.gradle never includes it).
+          # certs/** likewise (code-signing cert embeds into the manifest —
+          # a cert-only change once shipped a stale cert and broke OTA verify).
+          FP=$( { cat package.json app.json; sha256sum plugins/*.js 2>/dev/null | awk '{print $1}'; find modules certs -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | awk '{print $1}'; for f in $APP_REFS; do [ -f "$f" ] && sha256sum "$f" | awk '{print $1}'; done; } | sha256sum | cut -d' ' -f1)
+          echo "native inputs: $APP_REFS"
+          RAN_PREBUILD=0
+          if [ ! -d android ]; then
+            echo "android/ missing — fresh prebuild"
+            npx expo prebuild --platform android --no-install
+            echo "$FP" > "$FPH"
+            RAN_PREBUILD=1
+          elif [ ! -f "$FPH" ] || [ "$(cat "$FPH")" != "$FP" ]; then
+            echo "app config/deps changed — re-prebuild (native inputs will change)"
+            npx expo prebuild --platform android --no-install
+            echo "$FP" > "$FPH"
+            RAN_PREBUILD=1
+          else
+            echo "android/ in sync with config — skipping prebuild (keeps gradle/CMake outputs hot → fast warm build)"
+          fi
+          # A fresh prebuild over warm native outputs leaves STALE CMake cxx
+          # caches (missing generate_cxx_metadata_*.txt → configureCMake fails
+          # with FileNotFoundException). Drop only the cxx intermediates; the
+          # rest of the gradle/CMake warmth survives.
+          if [ "$RAN_PREBUILD" = "1" ]; then
+            rm -rf android/app/build/intermediates/cxx android/app/.cxx android/build/intermediates/cxx 2>/dev/null || true
+            echo "cleared stale CMake cxx caches post-prebuild"
+          fi
+
+      - name: Ensure CMake + Ninja in user-space SDK (RN native deps need it)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -d "$ANDROID_HOME/cmake" ]; then
+            echo "cmake already installed: $(ls "$ANDROID_HOME/cmake")"
+          else
+            echo "installing cmake (ninja ships inside)..."
+            yes | "$SDKM" "cmake;3.22.1" "cmake;3.30.5"
+          fi
+          ls "$ANDROID_HOME/cmake" 2>/dev/null
+
+      - name: Reset Metro transform cache (stale EXPO_PUBLIC_* inlines)
+        working-directory: apps/deenmate-mobile
+        run: |
+          # Metro's cache key ignores process.env, so a transform baked with an
+          # empty EXPO_PUBLIC_* is reused forever (button hides even though
+          # .env is correct now). /tmp/metro-* survives the light cleanup —
+          # wipe it ONLY when the EXPO_PUBLIC_* set changed, so warm caches
+          # (and fast builds) survive unchanged runs.
+          HASH="$(grep -E '^EXPO_PUBLIC_' .env 2>/dev/null | sort | sha256sum | cut -d' ' -f1)"
+          FP="$HOME/.metro-env-fp"
+          if [ -n "$HASH" ] && [ -f "$FP" ] && [ "$(cat "$FP")" = "$HASH" ]; then
+            echo "EXPO_PUBLIC_* unchanged — metro cache kept (warm)"
+          else
+            rm -rf /tmp/metro-* "$TMPDIR"/metro-* "$TMPDIR"/haste-map-metro-* ~/.metro 2>/dev/null || true
+            [ -n "$HASH" ] && printf '%s\n' "$HASH" > "$FP"
+            echo "metro cache cleared (EXPO_PUBLIC_* changed)"
+          fi
+
+      # The app's cmake autolinking (Android-autolinking.cmake) is generated
+      # from package.json codegenConfig and adds EVERY listed package's
+      # android/build/generated/source/codegen/jni as add_subdirectory. Some
+      # packages (webview, view-shot, screen-choreography, sp-react-native-
+      # in-app-updates, ...) are never wired into `:app:configureCMakeRel*`'s
+      # dependency graph, so configure fails on the missing jni dirs (CXX1429)
+      # even on a totally fresh install. Generate the codegen for ALL projects
+      # explicitly before the real build — the tasks are idempotent.
+      - name: Generate codegen artifacts (all autolinked packages)
+        working-directory: apps/deenmate-mobile/android
+        env:
+          ABI: ${{ inputs.abi || 'arm64-v8a,armeabi-v7a,x86_64' }}
+        run: |
+          set -e
+          if [ "${SKIP_BUILD:-0}" = "1" ]; then
+            echo "cached build - skipping this step"
+            exit 0
+          fi
+          ./gradlew generateCodegenSchemaFromJavaScript generateCodegenArtifactsFromSchema \
+            -PreactNativeArchitectures="$ABI" --no-daemon --parallel --max-workers=4
+          missing=0
+          for p in react-native-webview react-native-view-shot react-native-screen-choreography \
+                   sp-react-native-in-app-updates react-native-android-widget \
+                   react-native-gesture-handler react-native-onesignal; do
+            d="../node_modules/$p/android/build/generated/source/codegen/jni"
+            if [ -d "$d" ]; then echo "codegen OK: $p"; else echo "::warning::codegen MISSING: $p ($d)"; missing=1; fi
+          done
+          [ "$missing" = "1" ] && echo "WARN: some autolinked packages produced no codegen output" || true
+
+      - name: Build release APK + AAB (universal ABI, all cores, gradle build-cache)
+        working-directory: apps/deenmate-mobile/android
+        env:
+          ABI: ${{ inputs.abi || 'arm64-v8a,armeabi-v7a,x86_64' }}
+          BUILD_AAB: ${{ inputs.mode != 'test' }}
+        run: |
+          set -e
+          S=$SECONDS
+          EXPO_CACHE="$HOME/expo-build-cache/$CACHE_KEY"
+          if [ -f "$EXPO_CACHE/app-release.apk" ]; then
+            echo "Reusing cached Expo build for $CACHE_KEY - skipping Gradle"
+            mkdir -p app/build/outputs/apk/release app/build/outputs/bundle/release
+            cp "$EXPO_CACHE/app-release.apk" app/build/outputs/apk/release/app-release.apk
+            if [ -f "$EXPO_CACHE/app-release.aab" ]; then
+              cp "$EXPO_CACHE/app-release.aab" app/build/outputs/bundle/release/app-release.aab
+            fi
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          TASKS="app:assembleRelease"
+          if [ "${BUILD_AAB:-true}" = "true" ]; then TASKS="$TASKS app:bundleRelease"; else echo "AAB skipped (test build) — APK only"; fi
+          # NB: release বিল্ড বাধ্যতামূলক — assembleDebug-তে RNGP JS bundle বানায় না
+          # (debug = debuggable variant, bundle আসে শুধু Metro থেকে)। bundle ছাড়া
+          # APK ইন্সটল করলে app splash স্ক্রিনেই আটকে যায়।
+          # AAB বাধ্যতামূলক — Play Console upload এর জন্য (VERSION_RULE.md)।
+          # Release signing: prebuild always emits signingConfigs.debug for the
+          # release type → Play rejects ("signed in debug mode"). Patch the
+          # GENERATED android/app/build.gradle (gitignored) to the pinned
+          # release keystore (same key as capacitor/hybrid: passwords public).
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$HOME/deenmate-release.keystore"
+          echo "pinned keystore installed"
+          python3 - <<'PY'
+          import re
+          p = 'app/build.gradle'
+          s = open(p).read()
+          if 'signingConfigs' not in s or 'signingConfigs.release' not in s:
+              block = '''    signingConfigs {
+              release {
+                  storeFile file(System.getenv('HOME') + '/deenmate-release.keystore')
+                  storePassword 'deenmate2026'
+                  keyAlias 'deenmate'
+                  keyPassword 'deenmate2026'
+              }
+          }
+          '''
+              s = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+          if 'signingConfig signingConfigs.release' not in s:
+              s = s.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release')
+          # write-only-if-changed: mtime churn alone invalidates gradle tasks
+          cur = open(p).read()
+          if cur != s:
+              open(p, 'w').write(s)
+              print('release signing applied')
+          else:
+              print('release signing already applied (untouched)')
+          PY
+          python3 - <<'PY'
+          import re
+          p = 'gradle.properties'
+          s = open(p).read()
+          # FULL-SPEED profile: the VPS has 4 cores; every knob below exists to
+          # keep all 4 busy instead of idling on a 2-thread throttle.
+          # heap 3G (not 3.5G — 3.5G + Kotlin daemon used to OOM-kill on 7G box),
+          # Kotlin daemon capped, parallel + build cache + configuration cache-free
+          # (RN's RNGP is not config-cache safe, so we keep it off).
+          want = {
+              'org.gradle.jvmargs': '-Xmx3g -XX:MaxMetaspaceSize=640m',
+              'org.gradle.parallel': 'true',
+              'org.gradle.caching': 'true',
+              'kotlin.daemon.jvmargs': '-Xmx1200m',
+              'kotlin.incremental': 'true',
+              'android.enableJetifier': 'false',
+          }
+          for k, v in want.items():
+              if re.search(r'^' + re.escape(k) + '=', s, flags=re.M):
+                  s = re.sub(r'^' + re.escape(k) + '=.*$', k + '=' + v, s, flags=re.M)
+              else:
+                  s += '\n' + k + '=' + v + '\n'
+          cur = open(p).read()
+          if cur != s:
+              open(p, 'w').write(s)
+              print('gradle.properties tuned for full 4-core build')
+          else:
+              print('gradle.properties already tuned (untouched)')
+          PY
+          # SPEED (3-4 min warm target): incremental-first — app/build + lib
+          # outputs survive between runs, so gradle up-to-date checks skip work.
+          # Stale AAR metadata (aar-metadata.properties missing) kills
+          # checkReleaseAarMetadata — only then wipe once and retry.
+          # -x lintVital*: AGP lint is non-critical for our builds and eats
+          # hundreds of MB at the exact moment R8 peaks — skipping it stops
+          # the OOM daemon deaths on 8GB boxes.
+          LINT_SKIP="-x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease"
+          # FULL-SPEED: use every core (nproc), no `nice` throttle, and give the
+          # native toolchain the same parallelism. A failed first attempt falls
+          # back once to a conservative profile (stale AAR metadata or OOM)
+          # instead of failing the build outright.
+          WORKERS="${BUILD_WORKERS:-$(nproc 2>/dev/null || echo 4)}"
+          export CMAKE_BUILD_PARALLEL_LEVEL="$WORKERS"
+          echo "parallelism: gradle --max-workers=$WORKERS, cmake/ninja -j$WORKERS"
+          if ! ./gradlew $TASKS -PreactNativeArchitectures="$ABI" --no-daemon --build-cache --parallel --max-workers="$WORKERS" $LINT_SKIP; then
+            echo "full-speed attempt failed (likely stale AAR metadata or OOM) — wiping the APP build dir once and retrying at half speed"
+            # NB: wiping node_modules/react-native-*/android/build here also
+            # deletes third-party codegen output (codegen/jni), which the
+            # app's cmake autolinking then cannot find (CXX1429). app/build
+            # alone is enough to clear stale AAR metadata.
+            rm -rf app/build 2>/dev/null || true
+            export CMAKE_BUILD_PARALLEL_LEVEL=2
+            ./gradlew $TASKS -PreactNativeArchitectures="$ABI" --no-daemon --build-cache --parallel --max-workers=2 $LINT_SKIP
+          fi
+          echo "gradle took $((SECONDS - S))s"
+          ls -la app/build/outputs/apk/release/ app/build/outputs/bundle/release/ 2>&1 || true
+          mkdir -p "$EXPO_CACHE"
+          cp app/build/outputs/apk/release/app-release.apk "$EXPO_CACHE/app-release.apk" 2>/dev/null || true
+          cp app/build/outputs/bundle/release/app-release.aab "$EXPO_CACHE/app-release.aab" 2>/dev/null || true
+          echo "ABI_OUT=$ABI" >> "$GITHUB_ENV"
+
+      - name: Verify JS bundle is embedded in APK
+        working-directory: apps/deenmate-mobile/android
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || { echo "release APK not found: $APK"; exit 1; }
+          if unzip -l "$APK" | grep -q "assets/index.android.bundle"; then
+            echo "OK — JS bundle embedded:"
+            unzip -l "$APK" | grep "assets/index.android.bundle"
+          else
+            echo "FAIL — APK has NO JS bundle (splash hang). Check hermesc/bundling errors above."
+            exit 1
+          fi
+
+      - name: Publish to deenmate.com/apps/expo
+        env:
+          BUILD_AAB: ${{ inputs.mode != 'test' }}
+        run: |
+          set -e
+          SRC=apps/deenmate-mobile/android/app/build/outputs/apk/release/app-release.apk
+          BUNDLE=apps/deenmate-mobile/android/app/build/outputs/bundle/release/app-release.aab
+          # LIGHT path: stage in the runner's HOME, then the "Save build
+          # artifacts to Cloudflare R2" step uploads apps/deenmate-mobile/* to R2 — which
+          # is what https://deenmate.com/apps/ actually serves
+          # (nginx location ^~ /apps/ proxies R2, x-apps-source: r2).
+          # Do NOT stage under /opt/deenmate/public: root-owned, the runner
+          # cannot mkdir there (that broke the 2.5.0 publish on 2026-10-26).
+          APP_DIR="$HOME/publish/apps/deenmate-mobile"
+          echo "--- outputs diagnostic ---"
+          ls -la apps/deenmate-mobile/android/app/build/outputs/apk/release/ apps/deenmate-mobile/android/app/build/outputs/bundle/release/ 2>&1 || true
+          df -h ~ | tail -1
+          # Fallback: per-ABI split names (app-arm64-v8a-release.apk) — pick newest.
+          if [ ! -f "$SRC" ]; then
+            FALLBACK=$(find apps/deenmate-mobile/android/app/build/outputs/apk -name '*.apk' -newer apps/deenmate-mobile/app.json 2>/dev/null | head -1 || true)
+            if [ -n "$FALLBACK" ]; then echo "using fallback APK: $FALLBACK"; SRC="$FALLBACK"; fi
+          fi
+          if [ ! -f "$BUNDLE" ]; then
+            FALLBACK_B=$(find apps/deenmate-mobile/android/app/build/outputs/bundle -name '*.aab' -newer apps/deenmate-mobile/app.json 2>/dev/null | head -1 || true)
+            if [ -n "$FALLBACK_B" ]; then echo "using fallback AAB: $FALLBACK_B"; BUNDLE="$FALLBACK_B"; fi
+          fi
+          [ -f "$SRC" ] || { echo "APK not found: $SRC"; exit 1; }
+          if [ "${BUILD_AAB:-true}" = "true" ]; then
+            [ -f "$BUNDLE" ] || { echo "AAB not found: $BUNDLE (bundleRelease failed?)"; exit 1; }
+          else
+            echo "AAB skipped (test build) — APK only, NOT for Play upload"
+          fi
+          # CLEAN the staging dir first. It lives in $HOME, which is a bind mount
+          # (/opt/deenmate-runner/home) that survives container recreates, so
+          # every past build's deenmate-<version>.apk/.aab piles up there and the
+          # R2 upload step (which uploads *every* file in --dir) re-uploaded them
+          # again — deleting old versions in R2 looked like it "came back".
+          rm -rf "$APP_DIR"
+          mkdir -p "$APP_DIR"
+          cp -f "$SRC" "$APP_DIR/deenmate.apk"
+          if [ "${BUILD_AAB:-true}" = "true" ]; then cp -f "$BUNDLE" "$APP_DIR/deenmate.aab"; fi
+          VER=$(python3 -c "import json;print(json.load(open('apps/deenmate-mobile/app.json'))['expo']['version'])")
+          CODE=$(python3 -c "import json;print(json.load(open('apps/deenmate-mobile/app.json'))['expo']['android']['versionCode'])")
+          SIZE=$(stat -c %s "$APP_DIR/deenmate.apk")
+          if [ "${BUILD_AAB:-true}" = "true" ]; then ASIZE=$(stat -c %s "$APP_DIR/deenmate.aab"); else ASIZE=0; fi
+          printf '{"app":"deenmate-expo","version":"%s","versionCode":%s,"abi":"%s","sha":"%s","size":%d,"aabSize":%d,"time":"%s"}\n' \
+            "$VER" "$CODE" "$ABI_OUT" "${GITHUB_SHA:0:7}" "$SIZE" "$ASIZE" "$(date -u +%Y-%m-%dT%H:%M:%S)" \
+            > "$APP_DIR/deenmate.json"
+          printf '%s\n' "${GITHUB_SHA}" > "$APP_DIR/deenmate.sha"
+          # PERMANENT RULE (docs/ANDROID_RELEASE_RULE.md): every build publishes
+          # apk+aab+json+sha+sha1, release-signed, debuggable=false.
+          # (digests normalized: apksigner/keytool/openssl differ in case/colons)
+          normfp() { tr 'A-Z' 'a-z' | tr -d ': \t\r\n'; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | head -1)
+          [ -n "$APKSIGNER" ] || { echo "FATAL: apksigner missing"; exit 1; }
+          SHA1=$("$APKSIGNER" verify --print-certs "$APP_DIR/deenmate.apk" 2>/dev/null | grep -oiE 'sha-1 digest: [0-9a-f:]+' | head -1 | awk '{print $NF}' | normfp)
+          [ "${#SHA1}" = 40 ] || { echo "FATAL: bad APK fingerprint ($SHA1)"; exit 1; }
+          if [ "$SHA1" = "5e8f16062ea3cd2c4a0d547876baa6f38cabf625" ]; then echo "FATAL: debug-signed (Play rejects)"; exit 1; fi
+          if [ "${BUILD_AAB:-true}" = "true" ]; then
+            ASHA1=$(unzip -p "$APP_DIR/deenmate.aab" 'META-INF/*.RSA' | openssl pkcs7 -inform DER -print_certs 2>/dev/null | openssl x509 -fingerprint -sha1 -noout 2>/dev/null | grep -oiE '[0-9a-f:]{40,59}' | head -1 | normfp)
+            [ "$ASHA1" = "$SHA1" ] || { echo "FATAL: AAB cert ($ASHA1) != APK cert ($SHA1)"; exit 1; }
+            AABOUT=$(echo "$ASHA1" | sed 's/../&:/g;s/:$//')
+            printf '%s\n' "$(echo "$AABOUT" | tr 'a-z' 'A-Z')" > "$APP_DIR/deenmate.sha1"
+          else
+            echo "AAB cert check skipped (no AAB in test build)"
+          fi
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | head -1)
+          if "$AAPT" dump badging "$APP_DIR/deenmate.apk" 2>/dev/null | grep -q "application-debuggable"; then echo "FATAL: debuggable=true"; exit 1; fi
+          echo "SIGNING OK: $SHA1"
+
+          ls -la "$APP_DIR"
+          echo "PUBLISHED: https://deenmate.com/apps/expo/deenmate.apk"
+          echo "PUBLISHED: https://deenmate.com/apps/expo/deenmate.aab (Play Console)"
+          # PERMANENT RULE: keep every old version (never overwrite-only).
+          cp -f "$APP_DIR/deenmate.apk" "$APP_DIR/deenmate-${VER}.apk"
+          if [ "${BUILD_AAB:-true}" = "true" ]; then
+            cp -f "$APP_DIR/deenmate.aab" "$APP_DIR/deenmate-${VER}.aab"
+            echo "ARCHIVED: deenmate-${VER}.apk/.aab (old versions kept)"
+          else
+            echo "ARCHIVED: deenmate-${VER}.apk (test build, no AAB)"
+          fi
+          echo "checksum:  https://deenmate.com/apps/expo/deenmate.sha ($(cat "$APP_DIR/deenmate.sha"))"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deenmate-expo-build
+          path: /home/runner/publish/apps/deenmate-mobile/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build to Cloudflare R2 (apps/expo)
+        env:
+          R2_APP_S3_ENDPOINT: ${{ secrets.R2_APP_S3_ENDPOINT }}
+          R2_APP_BUCKET: ${{ secrets.R2_APP_BUCKET }}
+          R2_APP_ACCESS_KEY_ID: ${{ secrets.R2_APP_ACCESS_KEY_ID }}
+          R2_APP_SECRET_ACCESS_KEY: ${{ secrets.R2_APP_SECRET_ACCESS_KEY }}
+          R2_APP_PUBLIC_BASE: ${{ secrets.R2_APP_PUBLIC_BASE }}
+          R2_APP_MIRROR_BUCKET: ${{ secrets.R2_APP_MIRROR_BUCKET }}
+        run: |
+          set -e
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 2>&1 | tail -1 || true
+          DIR="$HOME/publish/apps/deenmate-mobile"
+          VER=$(python3 - "$DIR" <<'PYEOF'
+          import glob, json, sys
+          for f in glob.glob(sys.argv[1] + "/*.json"):
+              try:
+                  d = json.load(open(f))
+              except Exception:
+                  continue
+              if isinstance(d, dict) and d.get("version"):
+                  print(d["version"])
+                  break
+          PYEOF
+          )
+          echo "R2 upload: app=expo version=${VER:-unknown} dir=$DIR"
+          python3 scripts/r2-app-upload.py --app expo --dir "$DIR" --version "$VER"
+      - name: Light cleanup (keep android/build for incremental warm builds)
+        if: always()
+        run: |
+          df -h ~ | tail -1
+          rm -rf /tmp/gradle* /tmp/*.log 2>/dev/null || true
+          rm -rf apps/deenmate-mobile/node_modules/.cache 2>/dev/null || true
+          echo "after cleanup:"; df -h ~ | tail -1
+
+      - name: Send build to Telegram
+        if: always()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Self-hosted Bot API server (VPS, local mode, 2 GB upload cap) so the
+          # 64 MB APK and 79 MB AAB arrive as files, not links. The runners use
+          # host networking, so 127.0.0.1 reaches the published port.
+        run: |
+          bash scripts/telegram-send-build.sh expo "$HOME/publish/apps/deenmate-mobile" "Expo native • com.deenmate.app"
+
+      - name: Cleanup delivered outputs (Telegram only)
+        if: always()
+        run: |
+          rm -rf $HOME/publish/apps/deenmate-mobile $HOME/publish/apps/expo apps/deenmate-mobile/android/app/build/outputs 2>/dev/null || true
+          # No APK/AAB archive is kept on the VPS after Telegram delivery.
+          find "$HOME/expo-build-cache" -mindepth 1 -maxdepth 1 -type d -exec rm -rf {} + 2>/dev/null || true
+          find "$HOME/expo-build-cache" -type f -delete 2>/dev/null || true
+          echo "after cleanup:"; df -h / | tail -1
+

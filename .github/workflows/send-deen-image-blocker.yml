@@ -1,0 +1,87 @@
+name: Send Deen Image Blocker Extension
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: send-deen-image-blocker
+  cancel-in-progress: true
+
+jobs:
+  send:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Build standalone extension zip
+        working-directory: apps/deen-browser
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/deen-image-blocker dist
+          mkdir -p dist
+          cp -r app/src/main/assets/web_extensions/deen_image_blocker /tmp/deen-image-blocker
+          python3 - <<'PY'
+          import json, os, zipfile
+
+          root = '/tmp/deen-image-blocker'
+          manifest_path = os.path.join(root, 'manifest.json')
+          manifest = json.load(open(manifest_path, encoding='utf-8'))
+          manifest['permissions'] = [
+              p for p in manifest.get('permissions', [])
+              if p not in ('nativeMessaging', 'geckoViewAddons')
+          ]
+          with open(manifest_path, 'w', encoding='utf-8') as f:
+              json.dump(manifest, f, indent=2)
+
+          bg_path = os.path.join(root, 'background.js')
+          bg = open(bg_path, encoding='utf-8').read()
+          start = bg.find('try {\n  browser.runtime.sendMessage')
+          end = bg.find('function hostOf')
+          if start != -1 and end > start:
+              bg = bg[:start] + bg[end:]
+          with open(bg_path, 'w', encoding='utf-8') as f:
+              f.write(bg)
+
+          out = 'dist/deen-image-blocker.xpi'
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=9) as z:
+              for dirpath, _, files in os.walk(root):
+                  for name in files:
+                      p = os.path.join(dirpath, name)
+                      z.write(p, os.path.relpath(p, root))
+          print('zip bytes:', os.path.getsize(out))
+          PY
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deen-image-blocker-xpi
+          path: apps/deen-browser/dist/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Send extension zip to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash scripts/telegram-send-build.sh deen-image-protection apps/deen-browser/dist \
+            "Deen Image Blocker extension zip — install manually — install manually in Deen Browser"
+      - name: Cleanup delivered outputs (Telegram only)
+        if: always()
+        run: |
+          rm -rf apps/deen-browser/dist 2>/dev/null || true
+          echo "after cleanup:"; df -h / | tail -1
+

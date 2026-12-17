@@ -1,0 +1,49 @@
+name: Expo Preview (VPS)
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+on:
+  # Auto-run on push DISABLED (2026-09-22, user decision — pushes were
+  # triggering a preview build every time). Preview now builds ONLY on
+  # manual dispatch: Actions → Expo Preview (VPS) → Run workflow.
+  # Re-enable by restoring the push block below:
+  #   push:
+  #     paths: ['apps/deenmate-mobile/**', '.github/workflows/expo-preview.yml', 'scripts/publish-expo-preview.sh']
+  workflow_dispatch:
+concurrency: { group: expo-preview, cancel-in-progress: true }
+jobs:
+  publish-preview:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Setup pnpm
+        run: |
+          corepack enable
+          corepack prepare pnpm@10.34.5 --activate
+          pnpm --version
+      - name: Publish web preview to /apps/expo-preview
+        env:
+          EXPO_HMAC_SECRET: ${{ secrets.EXPO_PUBLIC_HMAC_SECRET }}
+        run: bash scripts/publish-expo-preview.sh
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: expo-preview-dist
+          path: apps/deenmate-mobile/dist/**
+          retention-days: 7
+          if-no-files-found: error
+

@@ -1,0 +1,147 @@
+name: Deen Files — Quick test build
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# Fast debug build for day-to-day testing. Skips R8/resource shrinking.
+# Manually triggered from Actions when you are ready to test on device.
+
+on:
+  workflow_dispatch:
+    inputs:
+      caption:
+        description: "Optional extra text for the Telegram message"
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deen-files-quick-test-build
+  cancel-in-progress: true
+
+jobs:
+  build-debug:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        working-directory: apps/deen-files
+    env:
+      GRADLE_OPTS: >-
+        -Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=768m
+        -Dkotlin.daemon.jvmargs=-Xmx1024m
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Show environment
+        run: |
+          echo "JAVA_HOME=$JAVA_HOME"
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" | tail -1
+
+      # BuildConfig values are read from env at configuration time; clear the
+      # generated sources so a newly added secret can never be masked by a
+      # stale up-to-date BuildConfig from the runner's reused workspace.
+      - name: Clear stale BuildConfig outputs
+        run: |
+          rm -rf nimbus/build/generated/source/buildConfig android/build/generated/source/buildConfig
+
+      - name: Configure Android SDK
+        run: |
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+
+      - name: Stop stale Gradle daemons
+        run: |
+          ./gradlew --stop || true
+          pkill -f 'org.jetbrains.kotlin.daemon.KotlinCompileDaemon' || true
+
+      - name: Build arm64 debug APK
+        run: |
+          ./gradlew :android:assembleDebug \
+            -PsplitAbis=true \
+            -PtargetAbi=arm64-v8a \
+            --no-configuration-cache \
+            --build-cache \
+            --parallel \
+            --stacktrace
+
+      - name: Pick APK
+        id: apk
+        run: |
+          set -euo pipefail
+          APK=$(find android/build/outputs/apk/debug -type f -name '*arm64*.apk' | head -n 1)
+          test -n "$APK"
+          SIZE=$(stat -c%s "$APK")
+          echo "path=$APK" >> "$GITHUB_OUTPUT"
+          echo "version=$(grep -oE 'appVersion = \"[^\"]+\"' gradle/libs.versions.toml | head -1 | cut -d'\"' -f2)" >> "$GITHUB_OUTPUT"
+          echo "Using $APK ($SIZE bytes)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deen-files-debug-apk
+          path: ${{ steps.apk.outputs.path }}
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Send APK to Telegram
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          TELEGRAM_API_BASE: https://api.telegram.org
+        run: |
+          set -euo pipefail
+          if [ -z "${TELEGRAM_BOT_TOKEN:-}" ] || [ -z "${TELEGRAM_CHAT_ID:-}" ]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID missing; APK not sent."
+            exit 0
+          fi
+          APK=${{ steps.apk.outputs.path }}
+          VER=${{ steps.apk.outputs.version }}
+          CAPTION="Deen Files test build ${VER}${GITHUB_RUN_NUMBER:+ (r$GITHUB_RUN_NUMBER)}\n${{ github.sha }}\n${{ inputs.caption }}"
+          curl -sS --max-time 600 \
+            -F "chat_id=${TELEGRAM_CHAT_ID}" \
+            --form-string "caption=${CAPTION}" \
+            -F "document=@${APK}" \
+            "${TELEGRAM_API_BASE}/bot${TELEGRAM_BOT_TOKEN}/sendDocument"
+          echo
+          echo "APK sent to Telegram."
+
+      - name: Light cleanup
+        if: always()
+        run: |
+          df -h / | tail -1
+          rm -rf android/build/outputs
+

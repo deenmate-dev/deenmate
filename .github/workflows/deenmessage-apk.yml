@@ -1,0 +1,453 @@
+name: Deen Message APK
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# মোবাইল-চ্যাট (Deen Message) অ্যাপের native APK বিল্ড — সম্পূর্ণ self-hosted
+# (VPS) রানারে, expo-apk.yml ("Expo APK Fast")-এর হুবহু প্যাটার্নে।
+# GitHub Actions storage/artifacts/ক্যাশ ব্যবহার না; APK সরাসরি পড়ে:
+#   https://deenmate.com/apps/chat/deenmessage.apk   (+ deenmessage.json, deenmessage.sha)
+#
+# গতি-নকশা:
+#   - self-hosted VPS রানার → ~/.gradle + ~/.npm ক্যাশ রান-থেকে-রান গরম থাকে
+#   - একটাই ABI (arm64-v8a) + gradle build-cache → সবচেয়ে দ্রুত
+#   - আলাদা fingerprint (~/.deenmessage-prebuild-fp) ও native backup
+#     (native-backup/android-src-deenmessage.tar.gz) — টাইমলাইন-অ্যাপের
+#     (deenmate-timeline-expo/) warm build keeper-এর স্টেটগুলো নষ্ট হয় না।
+#
+# আগে একবার "VPS Android SDK Setup" (workflow_dispatch) চালানো থাকা লাগবে
+# (Java 21 ~/jdk-21 + Android SDK ~/android-sdk + Node 22 ~/node22)।
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: 'ABI (দ্রুত বিল্ডের জন্য শুধু arm64-v8a)'
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - x86_64
+          - armeabi-v7a
+
+concurrency:
+  group: deenmessage-apk
+  cancel-in-progress: true
+
+jobs:
+  build-deenmessage-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+
+    steps:
+      # NOTE: ইচ্ছাকৃতভাবে actions/checkout@v4 নয় — codeload rate-limit (429) এড়াতে।
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Restore Firebase config (Actions secret / VPS store)
+        env:
+          DM_GSA: ${{ secrets.DEENMESSAGE_GOOGLE_SERVICES_JSON }}
+          GSA: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -u
+          cd apps/deen-message
+          if [ -s google-services.json ]; then echo "google-services.json already present"; exit 0; fi
+          for src in "$HOME/mobile-chat-secrets/google-services.json" \
+                     "/opt/deenmate/mobile-chat-secrets/google-services.json" \
+                     "$HOME/.config/deenmate/deenmessage-google-services.json"; do
+            if [ -s "$src" ]; then
+              install -m 600 "$src" google-services.json
+              echo "google-services.json restored from $src"
+              exit 0
+            fi
+          done
+          if [ -n "${DM_GSA:-}" ]; then
+            printf '%s' "$DM_GSA" > google-services.json
+            echo "google-services.json restored from secret DEENMESSAGE_GOOGLE_SERVICES_JSON"
+            exit 0
+          fi
+          if [ -n "${GSA:-}" ]; then
+            printf '%s' "$GSA" > /tmp/dm-gsa.json
+            if grep -q 'com.deenmessage.app' /tmp/dm-gsa.json; then
+              mv /tmp/dm-gsa.json google-services.json
+              echo "google-services.json restored from GOOGLE_SERVICES_JSON (project includes com.deenmessage.app)"
+              exit 0
+            fi
+            echo "::warning::GOOGLE_SERVICES_JSON does not contain com.deenmessage.app — ignored"
+            rm -f /tmp/dm-gsa.json
+          fi
+          echo "::error::google-services.json missing — prebuild needs it for com.deenmessage.app"
+          echo "Fix (one file, 1 minute):"
+          echo "  1) Firebase console -> project -> Add app -> Android -> package com.deenmessage.app"
+          echo "  2) download google-services.json"
+          echo "  3) Repo Settings -> Secrets -> New secret DEENMESSAGE_GOOGLE_SERVICES_JSON (paste the JSON)"
+          echo "     or: install -m600 google-services.json /home/runner/mobile-chat-secrets/google-services.json"
+          exit 1
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Check Android SDK
+        run: |
+          if [ ! -x "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" ] || [ ! -d "$ANDROID_HOME/platforms/android-36" ]; then
+            echo "Android SDK missing — আগে 'VPS Android SDK Setup' workflow চালাও"
+            exit 1
+          fi
+          df -h ~ | tail -1
+
+      - name: Write mobile .env (HMAC secret — server hard mode requires signed requests)
+        working-directory: apps/deen-message
+        run: |
+          set -e
+          SECRET="${{ secrets.EXPO_PUBLIC_HMAC_SECRET }}"
+          if [ -z "$SECRET" ] && [ -f "$GITHUB_WORKSPACE/.env" ]; then
+            SECRET=$(sed -nE 's/^VITE_APP_HMAC_SECRET="?([^"]*)"?.*/\1/p' "$GITHUB_WORKSPACE/.env" | head -n1)
+          fi
+          if [ -n "$SECRET" ]; then
+            printf 'EXPO_PUBLIC_API_URL=https://deenmate.com/php-api\nEXPO_PUBLIC_HMAC_SECRET=%s\n' "$SECRET" > .env
+            echo "mobile .env written (secret length: ${#SECRET})"
+          else
+            echo "WARN: no HMAC secret found — APK ships unsigned (server hard mode will 401)"
+          fi
+          # Google Sign-In IDs (EXPO_PUBLIC_* inlines at build time; button hides when empty).
+          # Primary: GitHub secret; fallback: VPS-local ~/.config/deenmessage/expo.env (KEY=value lines).
+          GWEB="${{ secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}"
+          GAND="${{ secrets.EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID }}"
+          if [ -f "$HOME/.config/deenmessage/expo.env" ]; then
+            for k in EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID; do
+              v=$(sed -nE "s/^${k}=(.*)/\1/p" "$HOME/.config/deenmessage/expo.env" | head -n1)
+              if [ -n "$v" ]; then
+                if [ "$k" = "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID" ] && [ -z "$GWEB" ]; then GWEB="$v"; fi
+                if [ "$k" = "EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID" ] && [ -z "$GAND" ]; then GAND="$v"; fi
+              fi
+            done
+          fi
+          touch .env
+          grep -q "^EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=" .env 2>/dev/null || echo "EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID=${GWEB}" >> .env
+          grep -q "^EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID=" .env 2>/dev/null || echo "EXPO_PUBLIC_GOOGLE_ANDROID_CLIENT_ID=${GAND}" >> .env
+          if [ -z "$GWEB" ]; then echo "WARN: no Google web client ID — Google button will hide"; else echo "Google web client ID injected"; fi
+
+      - name: Bake MS App-Key vault (appkey_mode=on requires signed requests)
+        working-directory: apps/deen-message
+        run: |
+          set -e
+          # AUTO (VPS self-hosted runner only): website primary/standby keys
+          # from the local DB — push builds bake keys with zero manual input.
+          # Precedence: .env > DB. Secrets never echoed.
+          for v in DM_APP_KEY DM_APP_SECRET DM_APP_STANDBY_KEY DM_APP_STANDBY_SECRET; do
+            if [ -f .env ]; then
+              val="$(grep "^EXPO_PUBLIC_${v}=" .env 2>/dev/null | cut -d= -f2- | tr -d ' \t\r\n')"
+              if [ -n "$val" ]; then export "EXPO_PUBLIC_${v}=$val"; fi
+            fi
+          done
+          if [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ] || [ -z "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] || [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ]; then
+            DBPASS="$(cat $HOME/.config/deenmate/dbpass 2>/dev/null | tr -d ' \r\n')"
+            if [ -n "$DBPASS" ]; then
+              PID="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT option_value FROM deenmate.system_options WHERE option_name='web_appkey_primary_id';" 2>/dev/null | tr -d ' \r\n')"
+              SID="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT option_value FROM deenmate.system_options WHERE option_name='web_appkey_standby_id';" 2>/dev/null | tr -d ' \r\n')"
+              if [ -n "$PID" ] && [ "$PID" != "0" ]; then
+                ROW="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT CONCAT(key_plain,'||',secret) FROM deenmate.app_keys WHERE id=${PID} AND is_active=1;" 2>/dev/null | tr -d '\r\n')"
+                K="${ROW%%||*}"; S="${ROW##*||}"
+                if [ -n "$K" ] && [ "$K" != "$ROW" ]; then
+                  [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ] && export EXPO_PUBLIC_DM_APP_KEY="$K"
+                  [ -z "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] && [ -n "$S" ] && export EXPO_PUBLIC_DM_APP_SECRET="$S"
+                  echo "MS App-Key: auto from DB primary id=${PID} (value hidden)"
+                fi
+              fi
+              if [ -n "$SID" ] && [ "$SID" != "0" ] && [ "$SID" != "$PID" ]; then
+                SROW="$(MYSQL_PWD="$DBPASS" docker exec -e MYSQL_PWD deenmate-db-1 mysql -udeenmate -N -e "SELECT CONCAT(key_plain,'||',secret) FROM deenmate.app_keys WHERE id=${SID} AND is_active=1;" 2>/dev/null | tr -d '\r\n')"
+                SK="${SROW%%||*}"; SS="${SROW##*||}"
+                if [ -n "$SK" ] && [ "$SK" != "$SROW" ]; then
+                  [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ] && export EXPO_PUBLIC_DM_APP_STANDBY_KEY="$SK"
+                  [ -z "${EXPO_PUBLIC_DM_APP_STANDBY_SECRET:-}" ] && [ -n "$SS" ] && export EXPO_PUBLIC_DM_APP_STANDBY_SECRET="$SS"
+                  echo "MS Standby-Key: auto from DB standby id=${SID} (value hidden)"
+                fi
+              fi
+            else
+              echo "MS App-Key: DB unreachable — manual .env needed"
+            fi
+          fi
+          node "$GITHUB_WORKSPACE/scripts/mskey-vault.cjs" --out apps/deen-message/src/lib/appkey.vault.ts --prefix EXPO_PUBLIC_DM_APP
+          if [ -z "${EXPO_PUBLIC_DM_APP_KEY:-}" ]; then
+            echo "MS App-Key: MISSING — enforcement ON থাকলে এই build API 401 পাবে"
+          else
+            echo "MS App-Key: baked into this build (value hidden)"
+            [ -n "${EXPO_PUBLIC_DM_APP_SECRET:-}" ] && echo "MS App-Secret: HMAC signing ON" || echo "MS App-Secret: missing — key-only build"
+            [ -n "${EXPO_PUBLIC_DM_APP_STANDBY_KEY:-}" ] && echo "MS Standby-Key: baked (instant rotation ready)" || echo "MS Standby-Key: missing — rotation will need a rebuild"
+          fi
+
+      - name: Install deps (npm ci — package-lock.json)
+        working-directory: apps/deen-message
+        run: |
+          # pnpm left stale isolated store and .cxx pointing to .pnpm path — clean it (WorkletJSCallInvoker executeSync mismatch)
+          if [ -d node_modules/.pnpm ]; then
+            echo "pnpm leftover detected — cleaning for npm (fix expo-modules-core Worklet mismatch)"
+            rm -rf node_modules 2>/dev/null || true
+            rm -rf android/app/.cxx 2>/dev/null || true
+          fi
+          npm ci --no-audit --no-fund --legacy-peer-deps
+          npx tsc --noEmit
+          echo "tsc OK"
+
+      - name: Bake release SHA (in-app update system)
+        run: echo "{\"release\":\"${GITHUB_SHA}\"}" > apps/deen-message/assets/release.json
+
+      - name: Generate native android project (only when config/deps changed — keeps gradle hot)
+        id: prebuild
+        working-directory: apps/deen-message
+        env:
+          CI: '1'
+        run: |
+          set -e
+          FPH="$HOME/.deenmessage-prebuild-fp"
+          # Fingerprint covers config + deps (including lock) AND every tracked asset file —
+          # otherwise icon/logo PNG changes or package-lock updates silently ship STALE native codegen (CMake missing jni dirs).
+          FP=$( { cat package.json app.json google-services.json package-lock.json pnpm-lock.yaml 2>/dev/null; find plugins -type f -name '*.js' | sort | xargs sha256sum 2>/dev/null | awk '{print $1}'; find assets -type f ! -name 'release.json' | sort | xargs sha256sum | awk '{print $1}'; } | sha256sum | cut -d' ' -f1)
+          RAN_PREBUILD=0
+          if [ ! -d android ]; then
+            echo "android/ missing — fresh prebuild"
+            npx expo prebuild --platform android --no-install
+            echo "$FP" > "$FPH"
+            RAN_PREBUILD=1
+          elif [ ! -f "$FPH" ] || [ "$(cat "$FPH")" != "$FP" ]; then
+            echo "app config/deps changed — re-prebuild (native inputs will change)"
+            npx expo prebuild --platform android --no-install
+            echo "$FP" > "$FPH"
+            RAN_PREBUILD=1
+          else
+            echo "android/ in sync with config — skipping prebuild (keeps gradle outputs hot → fast warm build)"
+          fi
+          if [ "$RAN_PREBUILD" = "1" ]; then
+            rm -rf android/app/build/intermediates/cxx android/app/.cxx android/build/intermediates/cxx 2>/dev/null || true
+            echo "cleared stale cxx caches post-prebuild (keeps android/build hot)"
+          fi
+          echo "ran=$RAN_PREBUILD" >> $GITHUB_OUTPUT
+
+      - name: Pre-generate codegen (fix missing jni dirs for async-storage/datetimepicker)
+        working-directory: apps/deen-message/android
+        env:
+          ABI: ${{ inputs.abi || 'arm64-v8a' }}
+        run: |
+          set -e
+          # pnpm switch leaves old CMake cache pointing to npm layout — clean it when jni missing
+          if [ ! -d ../node_modules/@react-native-async-storage/async-storage/android/build/generated/source/codegen/jni ] || [ ! -d ../node_modules/@react-native-community/datetimepicker/android/build/generated/source/codegen/jni ]; then
+            echo "jni missing — cleaning stale CMake cache (.cxx) for pnpm layout"
+            rm -rf app/.cxx 2>/dev/null || true
+            rm -rf ../node_modules/@react-native-async-storage/async-storage/android/build 2>/dev/null || true
+            rm -rf ../node_modules/@react-native-community/datetimepicker/android/build 2>/dev/null || true
+          fi
+          echo "Pre-generating codegen artifacts via Gradle (fixes CMake missing jni)..."
+          ./gradlew generateCodegenArtifactsFromSchema --no-daemon --build-cache --max-workers=2 -PreactNativeArchitectures="$ABI" 2>&1 | tail -n 100 || true
+          echo "Verifying codegen jni dirs..."
+          ls -la ../node_modules/@react-native-async-storage/async-storage/android/build/generated/source/codegen/jni 2>&1 | head -n 20 || echo "WARN: async-storage jni still missing (gradle task will create)"
+          ls -la ../node_modules/@react-native-community/datetimepicker/android/build/generated/source/codegen/jni 2>&1 | head -n 20 || echo "WARN: datetimepicker jni still missing"
+          ls -la app/build/generated/autolinking/src/main/jni/Android-autolinking.cmake 2>&1 | head -n 30 || echo "autolinking not yet — will be generated by :app:generateAutolinking"
+
+      - name: Ensure CMake + Ninja in user-space SDK (RN native deps need it)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -d "$ANDROID_HOME/cmake" ]; then
+            echo "cmake already installed: $(ls "$ANDROID_HOME/cmake")"
+          else
+            echo "installing cmake (ninja ships inside)..."
+            yes | "$SDKM" "cmake;3.22.1" "cmake;3.30.5"
+          fi
+          ls "$ANDROID_HOME/cmake" 2>/dev/null
+
+      - name: Build release APK (single ABI, gradle build-cache)
+        working-directory: apps/deen-message/android
+        env:
+          ABI: ${{ inputs.abi || 'arm64-v8a' }}
+        run: |
+          S=$SECONDS
+          # Release signing with the pinned keystore (passwords public in repo).
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$HOME/deenmate-release.keystore"
+          python3 - <<'PY'
+          p = 'app/build.gradle'
+          s = open(p).read()
+          if 'signingConfigs' not in s or 'signingConfigs.release' not in s:
+              block = '''    signingConfigs {
+              release {
+                  storeFile file(System.getenv('HOME') + '/deenmate-release.keystore')
+                  storePassword 'deenmate2026'
+                  keyAlias 'deenmate'
+                  keyPassword 'deenmate2026'
+              }
+          }
+          '''
+              s = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+          if 'signingConfig signingConfigs.release' not in s:
+              s = s.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release')
+          open(p, 'w').write(s)
+          print('release signing applied')
+          PY
+          nice -n 19 ./gradlew app:assembleRelease app:bundleRelease -PreactNativeArchitectures="$ABI" \
+            --no-daemon --build-cache --max-workers=2
+          echo "gradle took $((SECONDS - S))s"
+          ls -la app/build/outputs/apk/release/
+          echo "ABI_OUT=$ABI" >> "$GITHUB_ENV"
+
+      - name: Show APK signing cert (SHA-1 for Google OAuth Console)
+        working-directory: apps/deen-message/android
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          echo "=== cert fingerprints (add the SHA1 to Google Cloud Console → OAuth client → Android) ==="
+          "$JAVA_HOME/bin/keytool" -printcert -jarfile "$APK" | grep -Ei "SHA1|SHA256|Owner" || true
+
+      - name: Verify JS bundle is embedded in APK
+        working-directory: apps/deen-message/android
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || { echo "release APK not found: $APK"; exit 1; }
+          if unzip -l "$APK" | grep -q "assets/index.android.bundle"; then
+            echo "OK — JS bundle embedded:"
+            unzip -l "$APK" | grep "assets/index.android.bundle"
+          else
+            echo "FAIL — APK has NO JS bundle (splash hang). Check hermesc/bundling errors above."
+            exit 1
+          fi
+
+      - name: Publish to deenmate.com/apps/chat
+        run: |
+          set -e
+          SRC=apps/deen-message/android/app/build/outputs/apk/release/app-release.apk
+          # Staging dir inside the runner checkout (/root/your-deen-guide does
+          # not exist and /root is unreadable for the runner user). R2 is the
+          # real store — see "Save build artifacts to Cloudflare R2" below.
+          APP_DIR="$GITHUB_WORKSPACE/public/apps/chat"
+          [ -f "$SRC" ] || { echo "APK not found: $SRC"; exit 1; }
+          mkdir -p "$APP_DIR"
+          cp -f "$SRC" "$APP_DIR/deenmessage.apk"
+          # Versioned copy — CDN/browser caches the bare URL for a long time,
+          # so always give users the sha-suffixed URL for a guaranteed-fresh file.
+          cp -f "$SRC" "$APP_DIR/deenmessage-${GITHUB_SHA:0:7}.apk"
+          # Stable always-fresh alias (origin now sends no-cache, but the old
+          # bare URL stayed poisoned in Cloudflare edge cache — no purge perms).
+          cp -f "$SRC" "$APP_DIR/deenmessage-latest.apk"
+          BUNDLE=apps/deen-message/android/app/build/outputs/bundle/release/app-release.aab
+          [ -f "$BUNDLE" ] || { echo "AAB not found (bundleRelease failed?)"; exit 1; }
+          cp -f "$BUNDLE" "$APP_DIR/deenmessage.aab"
+          # PERMANENT RULE (docs/ANDROID_RELEASE_RULE.md): every build publishes
+          # apk+aab+json+sha+sha1, release-signed, debuggable=false.
+          # (digests normalized: apksigner/keytool/openssl differ in case/colons)
+          normfp() { tr 'A-Z' 'a-z' | tr -d ': \t\r\n'; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | head -1)
+          [ -n "$APKSIGNER" ] || { echo "FATAL: apksigner missing"; exit 1; }
+          SHA1=$("$APKSIGNER" verify --print-certs "$APP_DIR/deenmessage.apk" 2>/dev/null | grep -oiE 'sha-1 digest: [0-9a-f:]+' | head -1 | awk '{print $NF}' | normfp)
+          [ "${#SHA1}" = 40 ] || { echo "FATAL: bad APK fingerprint ($SHA1)"; exit 1; }
+          if [ "$SHA1" = "5e8f16062ea3cd2c4a0d547876baa6f38cabf625" ]; then echo "FATAL: debug-signed (Play rejects)"; exit 1; fi
+          ASHA1=$(unzip -p "$APP_DIR/deenmessage.aab" 'META-INF/*.RSA' | openssl pkcs7 -inform DER -print_certs 2>/dev/null | openssl x509 -fingerprint -sha1 -noout 2>/dev/null | grep -oiE '[0-9a-f:]{40,59}' | head -1 | normfp)
+          [ "$ASHA1" = "$SHA1" ] || { echo "FATAL: AAB cert ($ASHA1) != APK cert ($SHA1)"; exit 1; }
+          AABOUT=$(echo "$ASHA1" | sed 's/../&:/g;s/:$//')
+          printf '%s\n' "$(echo "$AABOUT" | tr 'a-z' 'A-Z')" > "$APP_DIR/deenmessage.sha1"
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | head -1)
+          if "$AAPT" dump badging "$APP_DIR/deenmessage.apk" 2>/dev/null | grep -q "application-debuggable"; then echo "FATAL: debuggable=true"; exit 1; fi
+          echo "SIGNING OK: $SHA1"
+          SIZE=$(stat -c %s "$APP_DIR/deenmessage.apk")
+          printf '{"app":"deen-message","abi":"%s","sha":"%s","size":%d,"time":"%s"}\n' \
+            "$ABI_OUT" "${GITHUB_SHA:0:7}" "$SIZE" "$(date -u +%Y-%m-%dT%H:%M:%S)" \
+            > "$APP_DIR/deenmessage.json"
+          printf '%s\n' "${GITHUB_SHA}" > "$APP_DIR/deenmessage.sha"
+          ls -la "$APP_DIR"
+          echo "PUBLISHED: https://deenmate.com/apps/chat/deenmessage.apk"
+          echo "checksum:  https://deenmate.com/apps/chat/deenmessage.sha ($(cat "$APP_DIR/deenmessage.sha"))"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deenmessage-build
+          path: ${{ github.workspace }}/public/apps/chat/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build to Cloudflare R2 (apps/chat)
+        env:
+          R2_APP_S3_ENDPOINT: ${{ secrets.R2_APP_S3_ENDPOINT }}
+          R2_APP_BUCKET: ${{ secrets.R2_APP_BUCKET }}
+          R2_APP_ACCESS_KEY_ID: ${{ secrets.R2_APP_ACCESS_KEY_ID }}
+          R2_APP_SECRET_ACCESS_KEY: ${{ secrets.R2_APP_SECRET_ACCESS_KEY }}
+          R2_APP_PUBLIC_BASE: ${{ secrets.R2_APP_PUBLIC_BASE }}
+          R2_APP_MIRROR_BUCKET: ${{ secrets.R2_APP_MIRROR_BUCKET }}
+        run: |
+          set -e
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 2>&1 | tail -1 || true
+          DIR="$GITHUB_WORKSPACE/public/apps/chat"
+          VER=$(python3 - "$DIR" <<'PYEOF'
+          import glob, json, sys
+          for f in glob.glob(sys.argv[1] + "/*.json"):
+              try:
+                  d = json.load(open(f))
+              except Exception:
+                  continue
+              if isinstance(d, dict) and d.get("version"):
+                  print(d["version"])
+                  break
+          PYEOF
+          )
+          echo "R2 upload: app=chat version=${VER:-unknown} dir=$DIR"
+          python3 scripts/r2-app-upload.py --app chat --dir "$DIR" --version "$VER"
+      - name: Send build to Telegram
+        if: always()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Self-hosted Bot API server (VPS, local mode, 2 GB upload cap) so the
+          # 64 MB APK and 79 MB AAB arrive as files, not links. The runners use
+          # host networking, so 127.0.0.1 reaches the published port.
+        run: |
+          bash scripts/telegram-send-build.sh chat "$GITHUB_WORKSPACE/public/apps/chat" "Deen Message"
+
+      - name: Cleanup delivered outputs (Telegram only)
+        if: always()
+        run: |
+          rm -rf $GITHUB_WORKSPACE/public/apps/chat apps/deen-message/android/app/build/outputs 2>/dev/null || true
+          echo "after cleanup:"; df -h / | tail -1
+      - name: Light cleanup (keep android/build for incremental warm builds)
+        if: always()
+        run: |
+          df -h ~ | tail -1
+          rm -rf /tmp/gradle* /tmp/*.log 2>/dev/null || true
+          rm -rf apps/deen-message/node_modules/.cache 2>/dev/null || true
+          echo "after cleanup:"; df -h ~ | tail -1
+
+      # Every build also lands in Telegram as one zip (apk + aab + json + sha +
+      # sha1) — the chat is the permanent, self-hosted delivery path, R2 stays
+      # as the download mirror. Credentials live in repo secrets.
+

@@ -1,0 +1,186 @@
+name: R2 — Re-archive current build (manual)
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# কেন: 2026-11-06-এ v2.9.10 বিল্ডের লগ `uploaded: …/deenmate-2.9.10.apk`
+# দেখিয়েছিল, step সবুজ ছিল — কিন্তু bucket-এ ভার্সনড ফাইলটা ছিল না
+# (`r2-app-prune.py` শুধু 2.9.9 খুঁজে পেয়েছিল)। এতে R2 dashboard-এ নতুন
+# ভার্সন দেখা যায় না, আর পুরনো ভার্সনে ফেরা (rollback) অসম্ভব হয়ে পড়ে।
+#
+# এই workflow লাইভ pointer ফাইল (deenmate.apk/.aab) নামিয়ে, sha256+size মিলিয়ে
+# দেখে, শুধু **ভার্সনড কপি** আপলোড করে (`--archive-only --skip-existing`) —
+# pointer ফাইল ও index.json কখনো overwrite করে না, তাই চলমান নতুন বিল্ডের
+# সাথে race-এ পুরনো ভার্সন ফিরে আসার ঝুঁকি নেই।
+#
+# Default = expo (apps/deenmate-mobile)। অন্য app-ও চলবে: index.json থেকে নাম/ভার্সন
+# নিজেই পড়ে নেয়, তাই ফাইলের নাম হার্ডকোড করা নেই।
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "app slug — যে prefix-এর index.json পড়বে (যেমন expo / lite / deen-message / panel-app)"
+        required: true
+        default: "expo"
+      prefix:
+        description: "R2 prefix (খালি = apps/<app>)"
+        required: false
+        default: ""
+      version:
+        description: "version override (খালি = index.json থেকে)"
+        required: false
+        default: ""
+
+concurrency:
+  group: r2-rearchive
+  cancel-in-progress: false
+
+jobs:
+  rearchive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Python deps (boto3)
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 2>&1 | tail -2 || true
+          python3 -c "import boto3; print('boto3 ok')"
+
+      - name: R2 credentials
+        env:
+          R2_APP_S3_ENDPOINT: ${{ secrets.R2_APP_S3_ENDPOINT }}
+          R2_APP_ACCESS_KEY_ID: ${{ secrets.R2_APP_ACCESS_KEY_ID }}
+          R2_APP_SECRET_ACCESS_KEY: ${{ secrets.R2_APP_SECRET_ACCESS_KEY }}
+          R2_APP_PUBLIC_BASE: ${{ secrets.R2_APP_PUBLIC_BASE }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          bash scripts/restore-r2-creds.sh
+          grep -E '^R2_APP_BUCKET=' secrets/r2-app.env
+
+      - name: Download live build + stage versioned copies
+        env:
+          APP_IN: ${{ inputs.app }}
+          PREFIX_IN: ${{ inputs.prefix }}
+          VER_IN: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          APP="${APP_IN}"
+          [[ "$APP" =~ ^[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "::error::bad app slug: $APP"; exit 1; }
+          PREFIX="${PREFIX_IN:-apps/$APP}"
+          [[ "$PREFIX" =~ ^apps/[a-z0-9][a-z0-9-]{0,30}$ ]] || { echo "::error::bad prefix: $PREFIX"; exit 1; }
+
+          BASE="https://deenmate.com/$PREFIX"
+          ROOT="$HOME/r2-rearchive"
+          OUT="$ROOT/$APP"
+          mkdir -p "$ROOT"
+          case "$OUT" in
+            "$ROOT"/*) ;;
+            *) echo "::error::refusing to touch $OUT"; exit 1 ;;
+          esac
+          rm -rf "$OUT"; mkdir -p "$OUT"
+
+          # index.json = latest version + বর্তমান ফাইলগুলোর নাম, সাইজ ও sha256
+          curl -fsS --retry 3 "$BASE/index.json?cb=$(date +%s%N)" -o "$ROOT/index.json"
+          VER="${VER_IN:-$(python3 -c "import json;print(json.load(open('$ROOT/index.json'))['version'])")}"
+          [[ "$VER" =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ ]] || { echo "::error::bad version: $VER"; exit 1; }
+          echo "version=$VER prefix=$PREFIX"
+
+          # শুধু pointer ফাইলগুলোর নাম/সাইজ/sha256 (নামে -<version>. নেই) —
+          # ভার্সনড কপি r2-app-upload.py নিজেই বানায়।
+          python3 - "$ROOT/index.json" "$VER" <<'PY' > "$ROOT/wanted.tsv"
+          import json, sys
+          idx = json.load(open(sys.argv[1])); ver = sys.argv[2]
+          for name, meta in idx["current"].items():
+              if f"-{ver}." in name:
+                  continue
+              print(f"{name}\t{meta['size']}\t{meta['sha256']}")
+          PY
+          [ -s "$ROOT/wanted.tsv" ] || { echo "::error::index.json-এ pointer ফাইল নেই"; exit 1; }
+
+          while IFS=$'\t' read -r NAME SIZE SHA; do
+            [[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || { echo "::error::unsafe name: $NAME"; exit 1; }
+            echo "downloading $NAME ($SIZE bytes)"
+            curl -fsS --retry 3 -H 'Cache-Control: no-cache' \
+              "$BASE/$NAME?cb=$(date +%s%N)" -o "$OUT/$NAME"
+            GOT=$(stat -c %s "$OUT/$NAME")
+            [ "$GOT" = "$SIZE" ] || { echo "::error::$NAME size $GOT != $SIZE (stale edge copy?)"; exit 1; }
+            SUM=$(sha256sum "$OUT/$NAME" | awk '{print $1}')
+            [ "$SUM" = "$SHA" ] || { echo "::error::$NAME sha256 mismatch — aborting (corrupt/stale)"; exit 1; }
+          done < "$ROOT/wanted.tsv"
+
+          # index.json-এ archived নামগুলোও থাকা দরকার (rollback/prune এগুলো পড়ে)
+          while IFS=$'\t' read -r NAME _SIZE _SHA; do
+            case "$NAME" in
+              *.apk|*.aab) cp -f "$OUT/$NAME" "$OUT/${NAME%.*}-$VER.${NAME##*.}" ;;
+            esac
+          done < "$ROOT/wanted.tsv"
+          ls -l "$OUT"
+
+          # এখানেই থামুন যদি এর মধ্যেই নতুন ভার্সন লাইভ হয়ে যায় (download-এর পর)
+          NOW_VER=$(curl -fsS --retry 3 "$BASE/index.json?cb=$(date +%s%N)" \
+            | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])")
+          [ "$NOW_VER" = "$VER" ] || { echo "::error::live version $NOW_VER != $VER — নতুন বিল্ড চলছে, পরে আবার চালান"; exit 1; }
+
+          echo "APP=$APP" >> "$GITHUB_ENV"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          echo "PREFIX=$PREFIX" >> "$GITHUB_ENV"
+          echo "STAGE=$OUT" >> "$GITHUB_ENV"
+
+      - name: Re-upload (versioned names only + HEAD verify)
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/r2-app-upload.py --app "$APP" --dir "$STAGE" \
+            --version "$VER" --prefix "$PREFIX" --archive-only --skip-existing
+
+      - name: Verify public URLs
+        run: |
+          set -euo pipefail
+          BASE="https://deenmate.com/$PREFIX"
+          FOUND=0
+          for FILE in "$STAGE"/*-"$VER".*; do
+            [ -f "$FILE" ] || continue
+            NAME=$(basename "$FILE"); SIZE=$(stat -c %s "$FILE")
+            HDR=$(curl -sI --retry 3 "$BASE/$NAME?cb=$(date +%s%N)" || true)
+            CODE=$(printf '%s' "$HDR" | head -1 | awk '{print $2}')
+            LEN=$(printf '%s' "$HDR" | tr -d '\r' | awk 'tolower($1)=="content-length:"{print $2}' | tail -1)
+            echo "$NAME -> HTTP ${CODE:-?} (${LEN:-?} bytes, expected $SIZE)"
+            case "$CODE" in
+              200|206) ;;
+              *) echo "::error::$BASE/$NAME এখনো ${CODE:-no-response}"; exit 1 ;;
+            esac
+            [ "$LEN" = "$SIZE" ] || { echo "::error::$NAME size $LEN != $SIZE (ভুল কনটেন্ট)"; exit 1; }
+            FOUND=$((FOUND+1))
+          done
+          [ "$FOUND" -gt 0 ] || { echo "::error::কোনো ভার্সনড ফাইল staging-এ নেই"; exit 1; }
+          echo "verified $FOUND versioned file(s) over the public URL ✓"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### R2 re-archive · app=${APP:-?} · version=${VER:-?}"
+            echo ""
+            echo "| item | value |"
+            echo "|---|---|"
+            echo "| prefix | \`${PREFIX:-?}\` |"
+            echo "| version | \`${VER:-?}\` |"
+            echo "| staging | \`${STAGE:-?}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup token workspace
+        if: always()
+        run: rm -rf "$GITHUB_WORKSPACE" "$HOME/r2-rearchive"
+

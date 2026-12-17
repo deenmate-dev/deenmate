@@ -1,0 +1,275 @@
+name: Capacitor APK
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# বিল্ড + পাবলিশ সম্পূর্ণ self-hosted (VPS) রানারে — GitHub Actions
+# storage/artifacts একদম ব্যবহার না (কোটা নেই)। APK সরাসরি
+# https://deenmate.com/apps/deenmate-web.apk-এ পড়ে।
+#
+# আগে একবার চালাও: "VPS Android SDK Setup" (workflow_dispatch) — Java + SDK ছাড়া
+# এই বিল্ড চলবে না।
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: capacitor-apk
+  cancel-in-progress: false
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+
+    steps:
+      # actions/checkout@v4 বাদ — codeload থেকে action ডাউনলোডে GitHub 429
+      # (rate-limit) এ ফেল হয়; plain git clone সবচেয়ে নির্ভরযোগ্য (expo-apk-এ প্রমাণিত)
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Install pnpm (GitHub-hosted)
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable 2>/dev/null || true
+            corepack prepare pnpm@10 --activate 2>/dev/null || npm install -g pnpm@10 --no-audit --no-fund
+          fi
+          pnpm config set store-dir "$HOME/.pnpm-store" --global || true
+          mkdir -p "$HOME/.pnpm-store"
+          echo "pnpm: $(pnpm -v) | store: $HOME/.pnpm-store"
+      - name: Check bun + Android SDK
+        run: |
+          command -v bun >/dev/null || { echo "bun missing — oven-sh/setup-bun step failed"; exit 1; }
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "$ANDROID_HOME/platforms/android-36" ]; then
+            yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          fi
+          [ -d "$ANDROID_HOME/platforms/android-36" ] || { echo "Android SDK platform android-36 missing"; exit 1; }
+          echo "Java: $("$JAVA_HOME/bin/java" -version 2>&1 | head -1)"
+          echo "Android SDK OK: $ANDROID_HOME"
+      - name: Build static web (SPA)
+        working-directory: apps/web
+        env:
+          VITE_DM_APP_KEY: ${{ secrets.DM_APP_KEY }}
+          VITE_DM_APP_SECRET: ${{ secrets.DM_APP_SECRET }}
+          VITE_DM_APP_STANDBY_KEY: ${{ secrets.DM_APP_STANDBY_KEY }}
+          VITE_DM_APP_STANDBY_SECRET: ${{ secrets.DM_APP_STANDBY_SECRET }}
+        run: |
+          bun install --frozen-lockfile
+          # MS App-Key vault (obfuscated); empty without secrets = keyless build.
+          # Web bundle (apps/web) is what the lite WebView loads — bake there.
+          node ../../scripts/mskey-vault.cjs --out apps/web/src/lib/appkey.vault.ts --prefix VITE_DM_APP
+          CAPACITOR_BUILD=1 bun run build
+
+      - name: Install Capacitor deps (pnpm, warm store → fast)
+        working-directory: apps/lite
+        run: pnpm install --frozen-lockfile --prefer-offline || (pnpm store prune && pnpm install --frozen-lockfile --prefer-offline)
+
+      - name: Restore Firebase config (optional — native push)
+        working-directory: apps/lite
+        env:
+          LITE_GSA: ${{ secrets.LITE_GOOGLE_SERVICES_JSON }}
+          GSA: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          set -u
+          f=app-patches/google-services.json
+          if [ -s "$f" ]; then echo "google-services.json already present"; exit 0; fi
+          if [ -n "${LITE_GSA:-}" ]; then
+            printf '%s' "$LITE_GSA" > "$f"
+            echo "google-services.json restored from secret LITE_GOOGLE_SERVICES_JSON"
+            exit 0
+          fi
+          if [ -n "${GSA:-}" ]; then
+            printf '%s' "$GSA" > /tmp/lite-gsa.json
+            if grep -q 'com.deenmate.web' /tmp/lite-gsa.json; then
+              mv /tmp/lite-gsa.json "$f"
+              echo "google-services.json restored from GOOGLE_SERVICES_JSON (has com.deenmate.web)"
+              exit 0
+            fi
+            echo "::warning::GOOGLE_SERVICES_JSON has no com.deenmate.web client — native push OFF this build"
+            rm -f /tmp/lite-gsa.json
+          fi
+          echo "::warning::apps/lite/app-patches/google-services.json missing — building without native push"
+
+      - name: Lite www + sync android + apply patches
+        working-directory: apps/lite
+        run: |
+          bash app-patches/apply-patches.sh www
+          if [ ! -d android ]; then
+            echo "android/ missing (gitignored) — adding platform"
+            npx cap add android
+          fi
+          npx cap sync android
+          if [ -n "$ANDROID_HOME" ]; then echo "sdk.dir=$ANDROID_HOME" > android/local.properties; fi
+          bash app-patches/apply-patches.sh android
+
+      - name: Set versionCode/versionName from package.json (Play Console needs bump every upload)
+        working-directory: apps/lite
+        run: |
+          set -e
+          VER=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          CODE=$(cat .version-code 2>/dev/null || echo 1)
+          python3 - "$VER" "$CODE" <<'PY'
+          import sys
+          from pathlib import Path
+          ver, code = sys.argv[1], sys.argv[2]
+          p = Path("android/app/build.gradle"); s = p.read_text()
+          import re
+          s2, n1 = re.subn(r'versionCode\s+\d+', f'versionCode {code}', s, count=1)
+          s2, n2 = re.subn(r'versionName\s+"[^"]+"', f'versionName "{ver}"', s2, count=1)
+          p.write_text(s2); print(f"gradle → versionName={ver} versionCode={code} (replaced {n1}/{n2})")
+          PY
+          echo "LITE_VER=$VER" >> "$GITHUB_ENV"
+          echo "LITE_CODE=$CODE" >> "$GITHUB_ENV"
+
+      - name: Install PINNED release keystore (from repo)
+        run: |
+          # The runner's $HOME does not persist between runs — generating here
+          # produced a DIFFERENT cert every build (broke DmIntegrity verify +
+          # App Links). The keystore is now pinned in the repo; passwords are
+          # already public in README/workflow, so committing adds no exposure.
+          cp -f apps/lite/release.keystore "$HOME/deenmate-release.keystore"
+          echo "pinned keystore installed → $HOME/deenmate-release.keystore"
+
+      - name: Build APK + AAB (release, signed, build-cache, low CPU priority)
+        working-directory: apps/lite/android
+        run: nice -n 19 ./gradlew assembleRelease bundleRelease --no-daemon --build-cache --max-workers=2
+
+      - name: Publish to deenmate.com/apps
+        run: |
+          set -e
+          SRC=apps/lite/android/app/build/outputs/apk/release/app-release.apk
+          BUNDLE=apps/lite/android/app/build/outputs/bundle/release/app-release.aab
+          # Staging dir inside the runner checkout (the old
+          # /root/your-deen-guide path does not exist and /root is not
+          # readable by the runner user). R2 is the real store — see the
+          # "Save build artifacts to Cloudflare R2" step below.
+          APP_DIR="$GITHUB_WORKSPACE/public/apps/lite"
+          [ -f "$SRC" ] || { echo "APK not found: $SRC"; exit 1; }
+          [ -f "$BUNDLE" ] || { echo "AAB not found: $BUNDLE (bundleRelease failed?)"; exit 1; }
+          SIZE_CHECK=$(stat -c %s "$SRC")
+          [ "$SIZE_CHECK" -le 23068672 ] || { echo "Lite APK too large: $SIZE_CHECK bytes (limit 23068672)"; exit 1; }
+          mkdir -p "$APP_DIR"
+          cp -f "$SRC" "$APP_DIR/deenmate-lite.apk"
+          cp -f "$BUNDLE" "$APP_DIR/deenmate-lite.aab"
+          SIZE=$(stat -c %s "$APP_DIR/deenmate-lite.apk")
+          ASIZE=$(stat -c %s "$APP_DIR/deenmate-lite.aab")
+          printf '{"version":"%s","versionCode":%s,"sha":"%s","size":%d,"aabSize":%d,"time":"%s"}\n' \
+            "${LITE_VER:-1.0.0}" "${LITE_CODE:-1}" "${GITHUB_SHA:0:7}" "$SIZE" "$ASIZE" "$(date -u +%Y-%m-%dT%H:%M:%S)" \
+            > "$APP_DIR/deenmate-lite.json"
+          printf '%s\n' "${GITHUB_SHA}" > "$APP_DIR/deenmate-lite.sha"
+          # PERMANENT RULE (docs/ANDROID_RELEASE_RULE.md): every build publishes
+          # apk+aab+json+sha+sha1, release-signed, debuggable=false.
+          # (digests normalized: apksigner/keytool/openssl differ in case/colons)
+          normfp() { tr 'A-Z' 'a-z' | tr -d ': \t\r\n'; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | head -1)
+          [ -n "$APKSIGNER" ] || { echo "FATAL: apksigner missing"; exit 1; }
+          SHA1=$("$APKSIGNER" verify --print-certs "$APP_DIR/deenmate-lite.apk" 2>/dev/null | grep -oiE 'sha-1 digest: [0-9a-f:]+' | head -1 | awk '{print $NF}' | normfp)
+          [ "${#SHA1}" = 40 ] || { echo "FATAL: bad APK fingerprint ($SHA1)"; exit 1; }
+          if [ "$SHA1" = "5e8f16062ea3cd2c4a0d547876baa6f38cabf625" ]; then echo "FATAL: debug-signed (Play rejects)"; exit 1; fi
+          ASHA1=$(unzip -p "$APP_DIR/deenmate-lite.aab" 'META-INF/*.RSA' | openssl pkcs7 -inform DER -print_certs 2>/dev/null | openssl x509 -fingerprint -sha1 -noout 2>/dev/null | grep -oiE '[0-9a-f:]{40,59}' | head -1 | normfp)
+          [ "$ASHA1" = "$SHA1" ] || { echo "FATAL: AAB cert ($ASHA1) != APK cert ($SHA1)"; exit 1; }
+          AABOUT=$(echo "$ASHA1" | sed 's/../&:/g;s/:$//')
+          printf '%s\n' "$(echo "$AABOUT" | tr 'a-z' 'A-Z')" > "$APP_DIR/deenmate-lite.sha1"
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | head -1)
+          if "$AAPT" dump badging "$APP_DIR/deenmate-lite.apk" 2>/dev/null | grep -q "application-debuggable"; then echo "FATAL: debuggable=true"; exit 1; fi
+          echo "SIGNING OK: $SHA1"
+
+          echo "Publish SHA → https://deenmate.com/apps/lite/deenmate-lite.sha ($(cat "$APP_DIR/deenmate-lite.sha"))"
+          ls -la "$APP_DIR"
+          echo "PUBLISHED: https://deenmate.com/apps/lite/deenmate-lite.apk"
+          echo "PUBLISHED: https://deenmate.com/apps/lite/deenmate-lite.aab (Play Console)"
+
+      - name: Send build to Telegram
+        if: always()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Self-hosted Bot API server (VPS, local mode, 2 GB upload cap) so the
+          # 64 MB APK and 79 MB AAB arrive as files, not links. The runners use
+          # host networking, so 127.0.0.1 reaches the published port.
+        run: |
+          bash scripts/telegram-send-build.sh lite "$GITHUB_WORKSPACE/public/apps/lite" "Lite WebView • com.deenmate.web"
+
+      - name: Cleanup delivered outputs (Telegram only)
+        if: always()
+        run: |
+          rm -rf $GITHUB_WORKSPACE/public/apps/lite apps/lite/android/app/build/outputs 2>/dev/null || true
+          echo "after cleanup:"; df -h / | tail -1
+      - name: Publish silent-OTA bundle (per-file manifest + mirror)
+        run: |
+          bash scripts/ota-publish.sh "$GITHUB_WORKSPACE/apps/lite/www" "${GITHUB_SHA:0:12}" "deenmate-lite-update.json"
+          echo "OTA manifest → https://deenmate.com/apps/updates/deenmate-lite-update.json"
+
+      - name: Upload OTA bundle to Cloudflare R2 (apps/updates)
+        env:
+          R2_APP_S3_ENDPOINT: ${{ secrets.R2_APP_S3_ENDPOINT }}
+          R2_APP_BUCKET: ${{ secrets.R2_APP_BUCKET }}
+          R2_APP_ACCESS_KEY_ID: ${{ secrets.R2_APP_ACCESS_KEY_ID }}
+          R2_APP_SECRET_ACCESS_KEY: ${{ secrets.R2_APP_SECRET_ACCESS_KEY }}
+          R2_APP_PUBLIC_BASE: ${{ secrets.R2_APP_PUBLIC_BASE }}
+          R2_APP_MIRROR_BUCKET: ${{ secrets.R2_APP_MIRROR_BUCKET }}
+        run: |
+          set -e
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 2>&1 | tail -1 || true
+          python3 scripts/r2-app-upload.py --app updates --dir "$GITHUB_WORKSPACE/public/apps/updates" --recursive
+      - name: Light cleanup (keep android/build for incremental warm builds)
+        if: always()
+        run: |
+          df -h ~ | tail -1
+          rm -rf /tmp/gradle* /tmp/*.log 2>/dev/null || true
+          rm -rf node_modules/.cache apps/lite/node_modules/.cache 2>/dev/null || true
+          echo "after cleanup:"; df -h ~ | tail -1
+
+      - name: Cleanup local.properties (secrets hygiene)
+        if: always()
+        working-directory: apps/lite
+        run: rm -f android/local.properties || true
+
+      # Every build also lands in Telegram as one zip (apk + aab + json + sha +
+      # sha1) — the chat is the permanent, self-hosted delivery path, R2 stays
+      # as the download mirror. Credentials live in repo secrets.
+

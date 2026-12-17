@@ -1,0 +1,92 @@
+name: R2 — Prune old app versions (manual)
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# পুরনো APK/AAB ভার্সন R2 থেকে মুছতে। Default = DRY RUN (কিছুই মোছে না),
+# তাই আগে `apply = false` দিয়ে চালিয়ে দেখুন কী কী মুছবে।
+#
+# SINGLE-BUCKET POLICY: শুধু `deenmateapp` prune হয় (মিরর বন্ধ 2026-11-05),
+# আর index.json-এর history থেকেও মুছে যাওয়া ভার্সন বাদ হয়ে যায়।
+# details: docs/APPS-R2.md ("পুরনো ভার্সন মোছা")
+
+on:
+  workflow_dispatch:
+    inputs:
+      app:
+        description: "app slug (expo / lite / deen-message / panel-app)"
+        required: true
+        default: "expo"
+      keep:
+        description: "সর্বশেষ কতগুলো ভার্সন রাখবেন"
+        required: true
+        default: "3"
+      apply:
+        description: "সত্যিই মুছবেন? (false = শুধু দেখাবে)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: r2-prune
+  cancel-in-progress: false
+
+jobs:
+  prune:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Python deps (boto3)
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 2>&1 | tail -2 || true
+          python3 -c "import boto3; print('boto3 ok')"
+
+      - name: R2 credentials
+        env:
+          R2_APP_S3_ENDPOINT: ${{ secrets.R2_APP_S3_ENDPOINT }}
+          R2_APP_ACCESS_KEY_ID: ${{ secrets.R2_APP_ACCESS_KEY_ID }}
+          R2_APP_SECRET_ACCESS_KEY: ${{ secrets.R2_APP_SECRET_ACCESS_KEY }}
+          R2_APP_PUBLIC_BASE: ${{ secrets.R2_APP_PUBLIC_BASE }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          bash scripts/restore-r2-creds.sh
+          # Single-bucket policy: restore-r2-creds.sh forces one bucket and
+          # strips the mirror, so prune only ever touches that bucket.
+          grep -E '^R2_APP_BUCKET=' secrets/r2-app.env
+          sed -E 's/^(R2_APP_SECRET_ACCESS_KEY|R2_APP_ACCESS_KEY_ID)=.*/\1=***/' secrets/r2-app.env
+
+      - name: Prune (dry run)
+        if: ${{ inputs.apply == false }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/r2-app-prune.py --app "${{ inputs.app }}" --keep "${{ inputs.keep }}"
+          echo "::notice::DRY RUN — কিছুই মোছা হয়নি। নিশ্চিত হলে apply=true দিয়ে আবার চালান।"
+
+      - name: Prune (apply)
+        if: ${{ inputs.apply == true }}
+        run: |
+          set -e
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/r2-app-prune.py --app "${{ inputs.app }}" --keep "${{ inputs.keep }}" --apply
+          echo "::notice::R2 prune সম্পন্ন — app=${{ inputs.app }}, keep=${{ inputs.keep }}"
+
+      - name: Summary
+        if: always()
+        run: |
+          cd "$GITHUB_WORKSPACE" 2>/dev/null || true
+          echo "### R2 prune · app=${{ inputs.app }} · keep=${{ inputs.keep }} · apply=${{ inputs.apply }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "বিস্তারিত উপরের step log-এ। দুই bucket + index.json একসাথে হ্যান্ডেল হয়।" >> "$GITHUB_STEP_SUMMARY"
+

@@ -1,0 +1,347 @@
+name: DeenPanel APK
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# DeenPanel admin app (apps/panel-app/) — self-hosted VPS runner build.
+# APK publish: https://deenmate.com/apps/deenpanel/deenpanel.apk (+ .aab/.json/.sha/.sha1)
+# Zero GitHub artifacts/cache. Release build only (debug APK splash-hangs).
+#
+# গতি-নকশা (expo-apk.yml parity):
+#   - fingerprint-gated prebuild: শুধু native-ইনপুট (package.json/app.json/
+#     babel.config.js/assets) বদলালে prebuild; JS-only push-এ (app/**, lib/**)
+#     gradle incremental → warm build ২-৩ মিনিট
+#   - self-hosted runner → ~/.gradle + pnpm store + android/build গরম থাকে
+#   - একটাই ABI (arm64-v8a); max-workers=2 + nice (লাইভ VPS সুরক্ষা)
+#   - প্রথম (cold) রান ~১০-২০ মিনিট, তারপর থেকে fast.
+
+on:
+  workflow_dispatch:
+    inputs:
+      abi:
+        description: 'ABI'
+        type: choice
+        default: arm64-v8a
+        options:
+          - arm64-v8a
+          - armeabi-v7a
+
+concurrency:
+  group: panel-apk
+  cancel-in-progress: true
+
+jobs:
+  build-panel-apk:
+    runs-on: ubuntu-latest
+    # [skip apk] in the commit message skips the whole build (docs/config-only pushes).
+    if: ${{ !contains(github.event.head_commit.message, '[skip apk]') }}
+    timeout-minutes: 120
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Install pnpm (GitHub-hosted)
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable 2>/dev/null || true
+            corepack prepare pnpm@10 --activate 2>/dev/null || npm install -g pnpm@10 --no-audit --no-fund
+          fi
+          pnpm config set store-dir "$HOME/.pnpm-store" --global || true
+          mkdir -p "$HOME/.pnpm-store"
+          echo "pnpm: $(pnpm -v) | store: $HOME/.pnpm-store"
+      - name: Free disk space (gradle fills 14GB runners)
+        run: |
+          df -h ~ | tail -1
+          pnpm store prune 2>/dev/null || true
+          rm -rf ~/.gradle/caches/transforms-* 2>/dev/null || true
+          df -h ~ | tail -1
+
+      - name: Use committed version (no auto-bump)
+        run: |
+          python3 -c "import json;d=json.load(open('apps/panel-app/app.json'));print('building',d['expo']['version'],'code',d['expo']['android']['versionCode'])"
+
+      - name: Install deps + tsc (incremental)
+        working-directory: apps/panel-app
+        run: |
+          # verify-store-integrity stays ON: corrupt warm store re-downloads
+          # instead of ENOENT-crashing mid-copy. One self-heal retry.
+          pnpm install --frozen-lockfile --prefer-offline || (pnpm store prune && pnpm install --frozen-lockfile --prefer-offline)
+          # Incremental tsc: buildinfo lives OUTSIDE the repo (git clean would
+          # delete it) — first run is full, warm runs only recheck changes.
+          mkdir -p "$HOME/.cache"
+          pnpm exec tsc --noEmit --incremental --tsBuildInfoFile "$HOME/.cache/deenpanel-tsconfig.tsbuildinfo"
+          echo "tsc OK"
+
+      - name: Restore warm android/ (reboot-safe)
+        working-directory: apps/panel-app
+        run: |
+          D="$HOME/panel-native-backup"
+          if [ ! -d android ] && [ -f "$D/android-src.tar.gz" ]; then
+            tar -xzf "$D/android-src.tar.gz" && echo "warm android/ restored from backup ($(du -h "$D/android-src.tar.gz" | cut -f1))"
+          else
+            echo "no restore needed (android/ present or no backup yet)"
+          fi
+
+      - name: Prebuild android (only when native inputs changed — keeps gradle/CMake hot)
+        working-directory: apps/panel-app
+        env:
+          CI: '1'
+        run: |
+          set -e
+          FPH="$HOME/.panel-prebuild-fp"
+          # Fingerprint covers ONLY native-affecting inputs: config + deps +
+          # the asset files app.json references. app/** + lib/** ride the JS
+          # bundle and must NOT trigger a full prebuild — otherwise every
+          # JS-only push pays a ~20min native rebuild (this was the slow cause).
+          FP=$( { cat package.json app.json babel.config.js 2>/dev/null; find assets -type f 2>/dev/null | sort | xargs sha256sum 2>/dev/null | awk '{print $1}'; } | sha256sum | cut -d' ' -f1)
+          RAN_PREBUILD=0
+          if [ ! -d android ]; then
+            echo "android/ missing — fresh prebuild"
+            npx expo prebuild --platform android --no-install
+            echo "$FP" > "$FPH"
+            RAN_PREBUILD=1
+          elif [ ! -f "$FPH" ] || [ "$(cat "$FPH")" != "$FP" ]; then
+            echo "native inputs changed — re-prebuild"
+            rm -rf android
+            npx expo prebuild --platform android --no-install
+            echo "$FP" > "$FPH"
+            RAN_PREBUILD=1
+          else
+            echo "android/ in sync — skipping prebuild (gradle/CMake outputs stay hot → fast warm build)"
+          fi
+          # A fresh prebuild over warm native outputs leaves STALE CMake cxx
+          # caches (configureCMake FileNotFoundException). Drop only the cxx
+          # intermediates when prebuild actually ran; otherwise keep them hot.
+          if [ "$RAN_PREBUILD" = "1" ]; then
+            rm -rf android/app/build/intermediates/cxx android/app/.cxx android/build/intermediates/cxx 2>/dev/null || true
+            echo "cleared stale CMake cxx caches post-prebuild"
+          fi
+
+      - name: Ensure CMake + Ninja in user-space SDK (RN native deps need it)
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -d "$ANDROID_HOME/cmake" ]; then
+            echo "cmake already installed: $(ls "$ANDROID_HOME/cmake")"
+          else
+            echo "installing cmake (ninja ships inside)..."
+            yes | "$SDKM" "cmake;3.22.1" "cmake;3.30.5"
+          fi
+          ls "$ANDROID_HOME/cmake" 2>/dev/null
+
+      - name: Build release APK + AAB (pinned keystore)
+        working-directory: apps/panel-app/android
+        env:
+          ABI: ${{ inputs.abi || 'arm64-v8a' }}
+        run: |
+          S=$SECONDS
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$HOME/deenmate-release.keystore"
+          python3 - <<'PY'
+          p = 'app/build.gradle'
+          s = open(p).read()
+          if 'signingConfigs.release' not in s:
+              block = '''    signingConfigs {
+              release {
+                  storeFile file(System.getenv('HOME') + '/deenmate-release.keystore')
+                  storePassword 'deenmate2026'
+                  keyAlias 'deenmate'
+                  keyPassword 'deenmate2026'
+              }
+          }
+          '''
+              s = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+          if 'signingConfig signingConfigs.release' not in s:
+              s = s.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release')
+          # write-only-if-changed: mtime churn alone invalidates gradle tasks
+          cur = open(p).read()
+          if cur != s:
+              open(p, 'w').write(s)
+              print('release signing applied')
+          else:
+              print('release signing already applied (untouched)')
+          PY
+          python3 - <<'PY'
+          import re
+          p = 'gradle.properties'
+          s = open(p).read()
+          s = re.sub(r'^org\.gradle\.jvmargs=.*$', 'org.gradle.jvmargs=-Xmx3500m -XX:MaxMetaspaceSize=768m', s, flags=re.M)
+          if 'org.gradle.jvmargs' not in s:
+              s += '\norg.gradle.jvmargs=-Xmx3500m -XX:MaxMetaspaceSize=768m\n'
+          cur = open(p).read()
+          if cur != s:
+              open(p, 'w').write(s)
+              print('gradle heap raised for R8')
+          else:
+              print('gradle heap already set (untouched)')
+          PY
+          # SPEED (2-3 min warm target): incremental-first — android/build +
+          # lib outputs survive between runs, so gradle up-to-date checks skip
+          # work. Stale AAR metadata kills checkReleaseAarMetadata — only then
+          # wipe once and retry.
+          # CPU: no `nice` (idle-priority starved gradle to ~10min on a busy
+          # VPS) — worker cap bounds the load instead, so live containers
+          # still get their fair share during the short build burst.
+          JOBS=$(nproc 2>/dev/null || echo 2)
+          [ "$JOBS" -gt 4 ] && JOBS=4
+          [ "$JOBS" -lt 2 ] && JOBS=2
+          echo "gradle workers: $JOBS"
+          if ! ./gradlew app:assembleRelease app:bundleRelease -PreactNativeArchitectures="$ABI" --no-daemon --build-cache --parallel --max-workers="$JOBS"; then
+            echo "incremental failed (likely stale AAR metadata) — wiping lib + app build dirs once and retrying"
+            rm -rf ../node_modules/react-native-*/android/build app/build 2>/dev/null || true
+            ./gradlew app:assembleRelease app:bundleRelease -PreactNativeArchitectures="$ABI" --no-daemon --build-cache --parallel --max-workers="$JOBS"
+          fi
+          echo "gradle took $((SECONDS - S))s"
+          ls -la app/build/outputs/apk/release/ app/build/outputs/bundle/release/
+
+      - name: Verify JS bundle embedded
+        working-directory: apps/panel-app/android
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || { echo "APK missing"; exit 1; }
+          unzip -l "$APK" | grep -q "assets/index.android.bundle" || { echo "NO JS bundle"; exit 1; }
+          echo "bundle OK"
+
+      - name: Publish to deenmate.com/apps/deenpanel
+        run: |
+          set -e
+          SRC=apps/panel-app/android/app/build/outputs/apk/release/app-release.apk
+          BUNDLE=apps/panel-app/android/app/build/outputs/bundle/release/app-release.aab
+          # Fallback: per-ABI split names — pick newest.
+          if [ ! -f "$SRC" ]; then
+            FALLBACK=$(find apps/panel-app/android/app/build/outputs/apk -name '*.apk' -newer apps/panel-app/app.json 2>/dev/null | head -1 || true)
+            if [ -n "$FALLBACK" ]; then echo "using fallback APK: $FALLBACK"; SRC="$FALLBACK"; fi
+          fi
+          if [ ! -f "$BUNDLE" ]; then
+            FALLBACK_B=$(find apps/panel-app/android/app/build/outputs/bundle -name '*.aab' -newer apps/panel-app/app.json 2>/dev/null | head -1 || true)
+            if [ -n "$FALLBACK_B" ]; then echo "using fallback AAB: $FALLBACK_B"; BUNDLE="$FALLBACK_B"; fi
+          fi
+          [ -f "$SRC" ] || { echo "APK not found: $SRC"; exit 1; }
+          [ -f "$BUNDLE" ] || { echo "AAB not found: $BUNDLE (bundleRelease failed?)"; exit 1; }
+          APP_DIR="$GITHUB_WORKSPACE/public/apps/deenpanel"
+          mkdir -p "$APP_DIR"
+          cp -f "$SRC" "$APP_DIR/deenpanel.apk"
+          cp -f "$BUNDLE" "$APP_DIR/deenpanel.aab"
+          VER=$(python3 -c "import json;print(json.load(open('apps/panel-app/app.json'))['expo']['version'])")
+          CODE=$(python3 -c "import json;print(json.load(open('apps/panel-app/app.json'))['expo']['android']['versionCode'])")
+          SHA=$(git rev-parse --short HEAD)
+          printf '{"name":"DeenPanel","version":"%s","code":%s,"sha":"%s","updated":"%s"}\n' "$VER" "$CODE" "$SHA" "$(date -u +%FT%TZ)" > "$APP_DIR/deenpanel.json"
+          sha256sum "$APP_DIR/deenpanel.apk" | awk '{print $1}' > "$APP_DIR/deenpanel.sha"
+          # PERMANENT RULE (docs/ANDROID_RELEASE_RULE.md): every build publishes
+          # apk+aab+json+sha+sha1, release-signed, debuggable=false.
+          normfp() { tr 'A-Z' 'a-z' | tr -d ': \t\r\n'; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | head -1)
+          [ -n "$APKSIGNER" ] || { echo "FATAL: apksigner missing"; exit 1; }
+          SHA1=$("$APKSIGNER" verify --print-certs "$APP_DIR/deenpanel.apk" 2>/dev/null | grep -oiE 'sha-1 digest: [0-9a-f:]+' | head -1 | awk '{print $NF}' | normfp)
+          [ "${#SHA1}" = 40 ] || { echo "FATAL: bad APK fingerprint ($SHA1)"; exit 1; }
+          if [ "$SHA1" = "5e8f16062ea3cd2c4a0d547876baa6f38cabf625" ]; then echo "FATAL: debug-signed (Play rejects)"; exit 1; fi
+          ASHA1=$(unzip -p "$APP_DIR/deenpanel.aab" 'META-INF/*.RSA' | openssl pkcs7 -inform DER -print_certs 2>/dev/null | openssl x509 -fingerprint -sha1 -noout 2>/dev/null | grep -oiE '[0-9a-f:]{40,59}' | head -1 | normfp)
+          [ "$ASHA1" = "$SHA1" ] || { echo "FATAL: AAB cert ($ASHA1) != APK cert ($SHA1)"; exit 1; }
+          AABOUT=$(echo "$ASHA1" | sed 's/../&:/g;s/:$//')
+          printf '%s\n' "$(echo "$AABOUT" | tr 'a-z' 'A-Z')" > "$APP_DIR/deenpanel.sha1"
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | head -1)
+          if "$AAPT" dump badging "$APP_DIR/deenpanel.apk" 2>/dev/null | grep -q "application-debuggable"; then echo "FATAL: debuggable=true"; exit 1; fi
+          echo "SIGNING OK: $SHA1"
+          ls -la "$APP_DIR"
+          # PERMANENT RULE: keep every old version (never overwrite-only).
+          cp -f "$APP_DIR/deenpanel.apk" "$APP_DIR/deenpanel-${VER}.apk"
+          cp -f "$APP_DIR/deenpanel.aab" "$APP_DIR/deenpanel-${VER}.aab"
+          echo "ARCHIVED: deenpanel-${VER}.apk/.aab (old versions kept)"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deenpanel-build
+          path: ${{ github.workspace }}/public/apps/deenpanel/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Upload build to Cloudflare R2 (apps/deenpanel)
+        env:
+          R2_APP_S3_ENDPOINT: ${{ secrets.R2_APP_S3_ENDPOINT }}
+          R2_APP_BUCKET: ${{ secrets.R2_APP_BUCKET }}
+          R2_APP_ACCESS_KEY_ID: ${{ secrets.R2_APP_ACCESS_KEY_ID }}
+          R2_APP_SECRET_ACCESS_KEY: ${{ secrets.R2_APP_SECRET_ACCESS_KEY }}
+          R2_APP_PUBLIC_BASE: ${{ secrets.R2_APP_PUBLIC_BASE }}
+          R2_APP_MIRROR_BUCKET: ${{ secrets.R2_APP_MIRROR_BUCKET }}
+        run: |
+          set -e
+          export PIP_BREAK_SYSTEM_PACKAGES=1
+          python3 -m pip install --user -q boto3 2>&1 | tail -1 || true
+          DIR="$GITHUB_WORKSPACE/public/apps/deenpanel"
+          VER=$(python3 - "$DIR" <<'PYEOF'
+          import glob, json, sys
+          for f in glob.glob(sys.argv[1] + "/*.json"):
+              try:
+                  d = json.load(open(f))
+              except Exception:
+                  continue
+              if isinstance(d, dict) and d.get("version"):
+                  print(d["version"])
+                  break
+          PYEOF
+          )
+          echo "R2 upload: app=deenpanel version=${VER:-unknown} dir=$DIR"
+          python3 scripts/r2-app-upload.py --app deenpanel --dir "$DIR" --version "$VER"
+      - name: Light cleanup (keep android/build for incremental warm builds)
+        if: always()
+        run: |
+          df -h ~ | tail -1
+          rm -rf /tmp/metro-* /tmp/gradle* /tmp/*.log 2>/dev/null || true
+          rm -rf apps/panel-app/node_modules/.cache 2>/dev/null || true
+          echo "after cleanup:"; df -h ~ | tail -1
+
+      - name: Send build to Telegram
+        if: always()
+        continue-on-error: true
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          # Self-hosted Bot API server (VPS, local mode, 2 GB upload cap) so the
+          # 64 MB APK and 79 MB AAB arrive as files, not links. The runners use
+          # host networking, so 127.0.0.1 reaches the published port.
+        run: |
+          bash scripts/telegram-send-build.sh deenpanel "$GITHUB_WORKSPACE/public/apps/deenpanel" "DeenPanel"
+
+      - name: Cleanup delivered outputs (Telegram only)
+        if: always()
+        run: |
+          rm -rf $GITHUB_WORKSPACE/public/apps/deenpanel apps/panel-app/android/app/build/outputs 2>/dev/null || true
+          echo "after cleanup:"; df -h / | tail -1
+

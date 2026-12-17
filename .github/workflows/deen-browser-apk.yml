@@ -1,0 +1,233 @@
+name: Deen Browser APK
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# Fenix-based Deen Browser lives in "apps/deen-browser/". Fast APK-only build on the
+# self-hosted DeenMate runner, signed with the pinned keystore and delivered to
+# Telegram. AAB is a separate, on-demand workflow (deen-browser-aab.yml).
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Version name (blank = 1.0.<run number>)"
+        required: false
+        type: string
+        default: ""
+      version_code:
+        description: "Version code (blank = run number)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deen-browser-apk
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      # VPS-এ 7 GB swap আছে। 2.5 GB heap-এ :app:packageForkRelease-এ
+      # OutOfMemoryError হয়েছে; 4 GB heap দেওয়া হলো (Pakagingrareめる)。
+      GRADLE_OPTS: >-
+        -Dorg.gradle.jvmargs=-Xmx4096m -XX:MaxMetaspaceSize=1024m -XX:ReservedCodeCacheSize=192m -XX:ParallelGCThreads=2
+        -Dkotlin.daemon.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=768m
+      # Glean-এর Miniconda pip-এ আগে একবার hash mismatch দেখা গেছে — cache বাদ দিই।
+      PIP_NO_CACHE_DIR: "0"
+
+    steps:
+      # git clone via token, not actions/checkout@v4 — codeload 429.
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Record source hash (cache key parity)
+        run: |
+          set -e
+          echo "SOURCE_HASH=$(git rev-parse 'HEAD:apps/deen-browser')" >> "$GITHUB_ENV"
+          echo "checked out $(git rev-parse --short HEAD)"
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          V_CODE="${{ inputs.version_code }}"
+          V_NAME="${{ inputs.version_name }}"
+          [ -n "$V_CODE" ] || V_CODE="${GITHUB_RUN_NUMBER}"
+          [ -n "$V_NAME" ] || V_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          echo "version $V_NAME (code $V_CODE)"
+          echo "code=$V_CODE" >> "$GITHUB_OUTPUT"
+          echo "name=$V_NAME" >> "$GITHUB_OUTPUT"
+          echo "CACHE_KEY=${SOURCE_HASH}-${V_NAME}-${V_CODE}" >> "$GITHUB_ENV"
+
+      - name: Ensure Android NDK 29 is installed
+        run: |
+          set -euo pipefail
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ ! -d "$ANDROID_HOME/ndk/29.0.14206865" ]; then
+            echo "Installing NDK 29 ..."
+            yes | "$SDKM" "ndk;29.0.14206865" || true
+            [ -d "$ANDROID_HOME/ndk/29.0.14206865" ] || { echo "NDK install failed"; exit 1; }
+          else
+            echo "NDK 29 already present"
+          fi
+
+      - name: Install pinned release keystore
+        env:
+          KEYSTORE_PASSWORD: deenmate2026
+          KEY_ALIAS: deenmate
+          KEY_PASSWORD: deenmate2026
+        run: |
+          set -euo pipefail
+          KEYSTORE="${RUNNER_TEMP}/deen-browser-release.jks"
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$KEYSTORE"
+          chmod 600 "$KEYSTORE"
+          "$JAVA_HOME/bin/keytool" -list -keystore "$KEYSTORE" \
+            -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" >/dev/null
+          echo "KEYSTORE=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+          echo "pinned keystore installed"
+
+      - name: Build release APK (parallel, cached)
+        working-directory: apps/deen-browser
+        run: |
+          set -euo pipefail
+          APK_CACHE=/home/runner/deen-browser-build/apk-cache
+          mkdir -p "$APK_CACHE"
+          if [ -f "$APK_CACHE/$CACHE_KEY.apk" ]; then
+            echo "Reusing cached signed APK for $CACHE_KEY - skipping Gradle"
+            mkdir -p dist
+            cp "$APK_CACHE/$CACHE_KEY.apk" dist/deen-browser.apk
+            echo "SKIP_BUILD=1" >> "$GITHUB_ENV"
+            exit 0
+          fi
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          rm -rf gradle/build/app/outputs/apk
+          ./gradlew :app:assembleForkRelease \
+            -PversionName="${{ steps.version.outputs.name }}" \
+            -PdisableOptimization \
+            --max-workers=4 --build-cache \
+            -x :app:lintVitalForkRelease -x :app:lintVitalAnalyzeForkRelease -x :app:lintVitalReportForkRelease \
+            -x :app:Bootstrap_CONDA_Miniconda3 \
+            -x :app:longfox:Bootstrap_CONDA_Miniconda3 \
+            -x :components:browser-engine-gecko:Bootstrap_CONDA_Miniconda3 \
+            -x :components:lib-crash:Bootstrap_CONDA_Miniconda3 \
+            -x :components:lib-integrity-googleplay:Bootstrap_CONDA_Miniconda3 \
+            -x :components:service-nimbus:Bootstrap_CONDA_Miniconda3
+
+      - name: Verify + sign + stage APK
+        id: build
+        working-directory: apps/deen-browser
+        run: |
+          set -euo pipefail
+          export PATH="$JAVA_HOME/bin:$PATH"
+          mkdir -p dist
+          if [ "${SKIP_BUILD:-0}" = "1" ]; then
+            echo "Using cached signed APK"
+            [ -s dist/deen-browser.apk ] || { echo "cached APK missing"; exit 1; }
+          else
+            # Mozilla conventions plugin sends buildDir to gradle/build/, not app/build/.
+            APK=$(find gradle/build/app/outputs/apk/forkRelease -type f -name '*arm64-v8a*.apk' -print -quit)
+            [ -n "$APK" ] || APK=$(find gradle/build/app/outputs/apk/forkRelease -type f -name '*.apk' -print -quit)
+            [ -n "$APK" ] || { echo "release APK not found"; exit 1; }
+            APKSIGNER="$(find "$ANDROID_HOME/build-tools" -type f -name apksigner -print -quit)"
+            "$APKSIGNER" sign --ks "$KEYSTORE" \
+              --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEY_PASSWORD \
+              --out dist/deen-browser.apk "$APK"
+            "$APKSIGNER" verify --print-certs dist/deen-browser.apk | \
+              grep -Ei "Verified using|Signer #1 certificate DN" \
+              || { echo "APK is not release-signed"; exit 1; }
+            cp dist/deen-browser.apk "/home/runner/deen-browser-build/apk-cache/$CACHE_KEY.apk"
+          fi
+
+          AAPT2="$(find "$ANDROID_HOME/build-tools" -type f -name aapt2 -print -quit)"
+          BADGING="$("$AAPT2" dump badging dist/deen-browser.apk 2>/dev/null | grep '^package:')"
+          echo "$BADGING"
+          case "$BADGING" in
+            *"name='com.deen.browser'"*) ;;
+            *) echo "ERROR: wrong package name"; exit 1 ;;
+          esac
+
+          (cd dist && sha256sum deen-browser.apk > deen-browser.sha256)
+          python3 - "${{ steps.version.outputs.name }}" "${{ steps.version.outputs.code }}" <<'PY'
+          import json, sys
+          name, code = sys.argv[1], sys.argv[2]
+          with open("dist/deen-browser.json", "w") as fh:
+              json.dump({"app": "deen-browser", "version": name,
+                         "versionCode": int(code), "package": "com.deen.browser"}, fh, indent=2)
+              fh.write("\n")
+          PY
+          echo "apk_bytes=$(stat -c%s dist/deen-browser.apk)" >> "$GITHUB_OUTPUT"
+          ls -lh dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deen-browser-apk
+          path: apps/deen-browser/dist/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Send build to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash scripts/telegram-send-build.sh deen-browser "apps/deen-browser/dist" \
+            "Deen Browser v${{ steps.version.outputs.name }} (code ${{ steps.version.outputs.code }})"
+
+      - name: Cleanup staged outputs (delivered to Telegram)
+        working-directory: apps/deen-browser
+        run: |
+          rm -rf dist gradle/build/app/outputs/apk
+          # No APK is kept on the VPS after Telegram delivery.
+          find /home/runner/deen-browser-build/apk-cache -maxdepth 1 -type f -name '*.apk' -delete 2>/dev/null || true
+          echo "after cleanup:"; df -h / | tail -1
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "### Deen Browser APK"
+            echo "- Version: \`${{ steps.version.outputs.name }}\` (code \`${{ steps.version.outputs.code }}\`)"
+            echo "- APK size: ${{ steps.build.outputs.apk_bytes }} bytes"
+            echo "- Signed with pinned DeenMate key, delivered to Telegram"
+          } >> "$GITHUB_STEP_SUMMARY"
+

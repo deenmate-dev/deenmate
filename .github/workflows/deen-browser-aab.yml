@@ -1,0 +1,131 @@
+name: Deen Browser AAB (on-demand)
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest. All source lives in the private
+# deenmate-dev/deenmate-source repo (checked out via SOURCE_PAT).
+# Do not dispatch this workflow from the private repo.
+
+# Alada workflow — শুধু যখন বলা হয় তখনই AAB বানানো হয়। সাধারণ APK build
+# deen-browser-apk.yml দিয়ে হয়; এই workflow শুধু :app:bundleForkRelease চালায়।
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: "Version name (blank = 1.0.<run number>)"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deen-browser-aab
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    env:
+      GRADLE_OPTS: >-
+        -Dorg.gradle.jvmargs=-Xmx2560m -XX:MaxMetaspaceSize=1024m -XX:ReservedCodeCacheSize=192m -XX:ParallelGCThreads=2
+        -Dkotlin.daemon.jvmargs=-Xmx1024m -XX:MaxMetaspaceSize=512m
+
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          persist-credentials: false
+          fetch-depth: 1
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+      - name: Resolve version
+        id: version
+        run: |
+          set -euo pipefail
+          V_NAME="${{ inputs.version_name }}"
+          [ -n "$V_NAME" ] || V_NAME="1.0.${GITHUB_RUN_NUMBER}"
+          echo "name=$V_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned release keystore
+        env:
+          KEYSTORE_PASSWORD: deenmate2026
+          KEY_ALIAS: deenmate
+          KEY_PASSWORD: deenmate2026
+        run: |
+          set -euo pipefail
+          KEYSTORE="${RUNNER_TEMP}/deen-browser-release.jks"
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$KEYSTORE"
+          chmod 600 "$KEYSTORE"
+          echo "KEYSTORE=$KEYSTORE" >> "$GITHUB_ENV"
+          echo "KEYSTORE_PASSWORD=$KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
+          echo "KEY_ALIAS=$KEY_ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASSWORD=$KEY_PASSWORD" >> "$GITHUB_ENV"
+
+      - name: Build + sign release AAB
+        working-directory: apps/deen-browser
+        run: |
+          set -euo pipefail
+          echo "sdk.dir=$ANDROID_HOME" > local.properties
+          chmod +x gradlew
+          ./gradlew :app:bundleForkRelease \
+            -PversionName="${{ steps.version.outputs.name }}" \
+            -PdisableOptimization \
+            --max-workers=2 --build-cache --stacktrace
+          AAB=$(find gradle/build/app/outputs/bundle/forkRelease -type f -name '*.aab' -print -quit)
+          [ -n "$AAB" ] || { echo "release AAB not found"; exit 1; }
+          mkdir -p dist
+          cp "$AAB" dist/deen-browser.aab
+          "$JAVA_HOME/bin/jarsigner" -keystore "$KEYSTORE" \
+            -storepass "$KEYSTORE_PASSWORD" -keypass "$KEY_PASSWORD" \
+            dist/deen-browser.aab "$KEY_ALIAS"
+          (cd dist && sha256sum deen-browser.aab > deen-browser-aab.sha256)
+          ls -lh dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deen-browser-aab
+          path: apps/deen-browser/dist/*
+          retention-days: 7
+          if-no-files-found: error
+
+      - name: Send AAB to Telegram
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: |
+          bash scripts/telegram-send-build.sh deen-browser-aab "apps/deen-browser/dist" \
+            "Deen Browser AAB v${{ steps.version.outputs.name }}"
+
+      - name: Cleanup staged outputs (delivered to Telegram)
+        working-directory: apps/deen-browser
+        run: |
+          rm -rf dist gradle/build/app/outputs/bundle
+          echo "after cleanup:"; df -h / | tail -1
+
