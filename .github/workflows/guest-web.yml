@@ -1,0 +1,59 @@
+name: DeenMate Without Account (web build)
+
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest (unlimited minutes for public repos). All
+# source lives in the private deenmate-dev/deenmate-source repo (checked
+# out via SOURCE_PAT). Source of truth for this file:
+# deenmate-source .github/workflows/guest-web.yml (allowlisted in
+# scripts/sync-shell.sh); this shell copy is the runnable entry point.
+# The app is a copy of products/final-script with account-related parts
+# removed (see products/deenmate-without-account/README.md in source).
+# Until the guest branch merges, build from feat/deenmate-without-account;
+# after merge, dispatch with source_ref=main.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "deenmate-source branch/ref to build"
+        required: true
+        default: "feat/deenmate-without-account"
+
+concurrency: { group: guest-web, cancel-in-progress: false }
+
+permissions:
+  contents: read
+
+jobs:
+  build-guest-web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        working-directory: products/deenmate-without-account
+        run: bun install --frozen-lockfile
+
+      - name: Build static site
+        working-directory: products/deenmate-without-account
+        run: bun run build:static
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: deenmate-without-account-dist
+          path: products/deenmate-without-account/dist/**
+          retention-days: 7
+          if-no-files-found: error
