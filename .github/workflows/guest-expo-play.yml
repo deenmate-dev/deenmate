@@ -60,7 +60,8 @@ jobs:
             printf '%s' "$GSA_JSON" > google-services.json
             echo "google-services.json restored ($(wc -c < google-services.json) bytes)"
           else
-            echo "WARN: GOOGLE_SERVICES_JSON secret missing — fresh prebuild may fail"
+            echo "WARN: GOOGLE_SERVICES_JSON secret missing — writing dummy file for guest build (Firebase features disabled)"
+            printf '%s' '{"project_info":{"project_number":"123456789012","project_id":"deenmate-guest-dummy","storage_bucket":"deenmate-guest-dummy.appspot.com"},"client":[{"client_info":{"mobilesdk_app_id":"1:123456789012:android:0123456789abcdef012345","android_client_info":{"package_name":"com.deenmate.app"}},"api_key":[{"current_key":"AIzaSyDummyKeyForGuestBuild0000000000"}]}],"configuration_version":"1"}' > google-services.json
           fi
 
       - name: Set up Java 21
