@@ -160,7 +160,7 @@ jobs:
           bash scripts/ota-guard.sh
 
       - name: Build .env (mirror expo-apk — empty env = unsigned/dead app)
-        working-directory: repo/apps/deenmate-mobile
+        working-directory: apps/deenmate-mobile
         env:
           EXPO_HMAC_SECRET: ${{ secrets.EXPO_PUBLIC_HMAC_SECRET }}
           EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID: ${{ secrets.EXPO_PUBLIC_GOOGLE_WEB_CLIENT_ID }}
@@ -228,7 +228,7 @@ jobs:
           find "$HOME/.metro-cache" -maxdepth 1 -mindepth 1 -mtime +14 -exec rm -rf {} + 2>/dev/null || true
 
       - name: Bake app-key vault (keyless bundle = site-wide 401 — NEVER skip)
-        working-directory: repo/apps/deenmate-mobile
+        working-directory: apps/deenmate-mobile
         env:
           # Optional repo-secret fallback for the VPS-resident key store —
           # set these two (and optionally the standby pair) in
