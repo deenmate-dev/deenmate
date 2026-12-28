@@ -1,0 +1,294 @@
+name: DeenMate Without Account (Play build)
+
+# Split system: runs from the PUBLIC shell repo deenmate-dev/deenmate on
+# GitHub-hosted ubuntu-latest (unlimited minutes for public repos). All
+# source lives in the private deenmate-dev/deenmate-source repo (checked
+# out via SOURCE_PAT). Source of truth for this file:
+# deenmate-source .github/workflows/guest-expo-play.yml (allowlisted in
+# scripts/sync-shell.sh); this shell copy is the runnable entry point.
+# Builds the without-account edition of apps/deenmate-mobile (guest mode
+# forced on, account screens disabled) and uploads APK + AAB artifacts
+# for Play Console upload by the maintainer. Until the guest branch
+# merges, dispatch with source_ref=feat/mobile-guest; after merge use main.
+on:
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: "deenmate-source branch/ref to build"
+        required: true
+        default: "feat/mobile-guest"
+      abi:
+        description: "ABI set (universal default for Play)"
+        type: choice
+        default: arm64-v8a,armeabi-v7a,x86_64
+        options:
+          - arm64-v8a,armeabi-v7a,x86_64
+          - arm64-v8a
+          - x86_64
+          - armeabi-v7a
+
+concurrency: { group: guest-expo-play, cancel-in-progress: false }
+
+permissions:
+  contents: read
+
+jobs:
+  build-guest-play:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      NODE_OPTIONS: "--max-old-space-size=4096"
+    steps:
+      - name: Checkout source (private, via SOURCE_PAT)
+        uses: actions/checkout@v4
+        with:
+          repository: deenmate-dev/deenmate-source
+          token: ${{ secrets.SOURCE_PAT }}
+          ref: ${{ inputs.source_ref }}
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Safe-area guard (no double top inset)
+        run: bash scripts/check-safe-area.sh
+
+      - name: Restore google-services.json (prebuild needs it)
+        working-directory: apps/deenmate-mobile
+        env:
+          GSA_JSON: ${{ secrets.GOOGLE_SERVICES_JSON }}
+        run: |
+          if [ -n "${GSA_JSON:-}" ]; then
+            printf '%s' "$GSA_JSON" > google-services.json
+            echo "google-services.json restored ($(wc -c < google-services.json) bytes)"
+          else
+            echo "WARN: GOOGLE_SERVICES_JSON secret missing — fresh prebuild may fail"
+          fi
+
+      - name: Set up Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Resolve JAVA_HOME / ANDROID_HOME (GitHub-hosted)
+        run: |
+          set -e
+          : "${ANDROID_HOME:=$HOME/android-sdk}"
+          [ -d "$ANDROID_HOME/platforms" ] || ANDROID_HOME=/usr/local/lib/android/sdk
+          echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+          echo "JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+          java -version 2>&1 | head -1
+          node -v
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install Android SDK packages (idempotent)
+        run: |
+          set -e
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKM" ] || { echo "sdkmanager missing at $ANDROID_HOME"; exit 1; }
+          yes | "$SDKM" "platforms;android-36" "build-tools;36.0.0" >/dev/null 2>&1 || true
+          ls "$ANDROID_HOME/platforms" | head
+
+      - name: Install pnpm (GitHub-hosted)
+        run: |
+          if ! command -v pnpm >/dev/null 2>&1; then
+            corepack enable 2>/dev/null || true
+            corepack prepare pnpm@10 --activate 2>/dev/null || npm install -g pnpm@10 --no-audit --no-fund
+          fi
+          pnpm config set store-dir "$HOME/.pnpm-store" --global || true
+          mkdir -p "$HOME/.pnpm-store"
+          echo "pnpm: $(pnpm -v) | store: $HOME/.pnpm-store"
+
+      - name: Use committed version (no auto-bump)
+        run: |
+          python3 -c "import json;d=json.load(open('apps/deenmate-mobile/app.json'));print('building',d['expo']['version'],'code',d['expo']['android']['versionCode'])"
+
+      - name: Inject app .env (minimal, guest build)
+        working-directory: apps/deenmate-mobile
+        env:
+          EXPO_HMAC_SECRET: ${{ secrets.EXPO_PUBLIC_HMAC_SECRET }}
+        run: |
+          set -e
+          cp .env.example .env 2>/dev/null || touch .env
+          if [ -n "${EXPO_HMAC_SECRET:-}" ]; then
+            if grep -q "^EXPO_PUBLIC_HMAC_SECRET=" .env 2>/dev/null; then
+              sed -i "s|^EXPO_PUBLIC_HMAC_SECRET=.*|EXPO_PUBLIC_HMAC_SECRET=${EXPO_HMAC_SECRET}|" .env
+            else
+              echo "EXPO_PUBLIC_HMAC_SECRET=${EXPO_HMAC_SECRET}" >> .env
+            fi
+          fi
+          grep -q '^EXPO_PUBLIC_GIT_SHA=' .env 2>/dev/null && sed -i "s|^EXPO_PUBLIC_GIT_SHA=.*|EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}|" .env || echo "EXPO_PUBLIC_GIT_SHA=${GITHUB_SHA}" >> .env
+          while IFS='=' read -r k v; do
+            case "$k" in
+              EXPO_PUBLIC_*)
+                v="$(printf '%s' "$v" | tr -d '\r')"
+                if [ -n "$v" ]; then echo "${k}=${v}" >> "$GITHUB_ENV"; fi
+                ;;
+            esac
+          done < .env
+          echo "env prepared ($(wc -l < .env) lines)"
+
+      - name: Install mobile deps + typecheck
+        working-directory: apps/deenmate-mobile
+        run: |
+          set -e
+          pnpm install --frozen-lockfile --prefer-offline || pnpm install --frozen-lockfile
+          pnpm exec tsc --noEmit
+          echo "tsc OK"
+
+      - name: Generate native android project (fresh prebuild)
+        working-directory: apps/deenmate-mobile
+        env:
+          CI: '1'
+        run: |
+          set -e
+          npx expo prebuild --platform android --no-install
+          rm -rf android/app/build/intermediates/cxx android/app/.cxx android/build/intermediates/cxx 2>/dev/null || true
+
+      - name: Ensure CMake + Ninja in user-space SDK
+        run: |
+          SDKM="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          if [ -d "$ANDROID_HOME/cmake" ]; then
+            echo "cmake already installed: $(ls "$ANDROID_HOME/cmake")"
+          else
+            echo "installing cmake (ninja ships inside)..."
+            yes | "$SDKM" "cmake;3.22.1" "cmake;3.30.5"
+          fi
+          ls "$ANDROID_HOME/cmake" 2>/dev/null
+
+      - name: Generate codegen artifacts (all autolinked packages)
+        working-directory: apps/deenmate-mobile/android
+        env:
+          ABI: ${{ inputs.abi }}
+        run: |
+          set -e
+          ./gradlew generateCodegenSchemaFromJavaScript generateCodegenArtifactsFromSchema \
+            -PreactNativeArchitectures="$ABI" --no-daemon --parallel --max-workers=4
+          missing=0
+          for p in react-native-webview react-native-view-shot react-native-screen-choreography \
+                   sp-react-native-in-app-updates react-native-android-widget \
+                   react-native-gesture-handler react-native-onesignal; do
+            d="../node_modules/$p/android/build/generated/source/codegen/jni"
+            if [ -d "$d" ]; then echo "codegen OK: $p"; else echo "::warning::codegen MISSING: $p ($d)"; missing=1; fi
+          done
+          [ "$missing" = "1" ] && echo "WARN: some autolinked packages produced no codegen output" || true
+
+      - name: Build release APK + AAB (release-signed, Play-ready)
+        working-directory: apps/deenmate-mobile/android
+        env:
+          ABI: ${{ inputs.abi }}
+        run: |
+          set -e
+          S=$SECONDS
+          # Release signing: patch GENERATED android/app/build.gradle to the
+          # pinned release keystore (same key as the main app / Play enroll).
+          cp -f "$GITHUB_WORKSPACE/apps/lite/release.keystore" "$HOME/deenmate-release.keystore"
+          echo "pinned keystore installed"
+          python3 - <<'PY'
+          import re
+          p = 'app/build.gradle'
+          s = open(p).read()
+          if 'signingConfigs' not in s or 'signingConfigs.release' not in s:
+              block = '''    signingConfigs {
+              release {
+                  storeFile file(System.getenv('HOME') + '/deenmate-release.keystore')
+                  storePassword 'deenmate2026'
+                  keyAlias 'deenmate'
+                  keyPassword 'deenmate2026'
+              }
+          }
+          '''
+              s = s.replace('    buildTypes {', block + '    buildTypes {', 1)
+          if 'signingConfig signingConfigs.release' not in s:
+              s = s.replace('signingConfig signingConfigs.debug', 'signingConfig signingConfigs.release')
+          cur = open(p).read()
+          if cur != s:
+              open(p, 'w').write(s)
+              print('release signing applied')
+          else:
+              print('release signing already applied (untouched)')
+          PY
+          python3 - <<'PY'
+          import re
+          p = 'gradle.properties'
+          s = open(p).read()
+          want = {
+              'org.gradle.jvmargs': '-Xmx3g -XX:MaxMetaspaceSize=640m',
+              'org.gradle.parallel': 'true',
+              'org.gradle.caching': 'true',
+              'kotlin.daemon.jvmargs': '-Xmx1200m',
+              'kotlin.incremental': 'true',
+              'android.enableJetifier': 'false',
+          }
+          for k, v in want.items():
+              if re.search(r'^' + re.escape(k) + '=', s, flags=re.M):
+                  s = re.sub(r'^' + re.escape(k) + '=.*$', k + '=' + v, s, flags=re.M)
+              else:
+                  s += '\n' + k + '=' + v + '\n'
+          cur = open(p).read()
+          if cur != s:
+              open(p, 'w').write(s)
+              print('gradle.properties tuned for full-speed build')
+          else:
+              print('gradle.properties already tuned (untouched)')
+          PY
+          TASKS="app:assembleRelease app:bundleRelease"
+          LINT_SKIP="-x lintVitalAnalyzeRelease -x lintVitalReportRelease -x lintVitalRelease"
+          WORKERS="${BUILD_WORKERS:-$(nproc 2>/dev/null || echo 4)}"
+          export CMAKE_BUILD_PARALLEL_LEVEL="$WORKERS"
+          echo "parallelism: gradle --max-workers=$WORKERS, cmake/ninja -j$WORKERS"
+          if ! ./gradlew $TASKS -PreactNativeArchitectures="$ABI" --no-daemon --build-cache --parallel --max-workers="$WORKERS" $LINT_SKIP; then
+            echo "full-speed attempt failed — wiping the APP build dir once and retrying at half speed"
+            rm -rf app/build 2>/dev/null || true
+            export CMAKE_BUILD_PARALLEL_LEVEL=2
+            ./gradlew $TASKS -PreactNativeArchitectures="$ABI" --no-daemon --build-cache --parallel --max-workers=2 $LINT_SKIP
+          fi
+          echo "gradle took $((SECONDS - S))s"
+          ls -la app/build/outputs/apk/release/ app/build/outputs/bundle/release/ 2>&1 || true
+
+      - name: Verify JS bundle is embedded in APK
+        working-directory: apps/deenmate-mobile/android
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || { echo "release APK not found: $APK"; exit 1; }
+          if unzip -l "$APK" | grep -q "assets/index.android.bundle"; then
+            echo "OK — JS bundle embedded"
+          else
+            echo "FAIL — APK has NO JS bundle (splash hang)"
+            exit 1
+          fi
+
+      - name: Verify release signing (Play-ready)
+        working-directory: apps/deenmate-mobile
+        run: |
+          set -e
+          APK=android/app/build/outputs/apk/release/app-release.apk
+          AAB=android/app/build/outputs/bundle/release/app-release.aab
+          normfp() { tr 'A-Z' 'a-z' | tr -d ': \t\r\n'; }
+          APKSIGNER=$(ls "$ANDROID_HOME"/build-tools/*/apksigner 2>/dev/null | head -1)
+          [ -n "$APKSIGNER" ] || { echo "FATAL: apksigner missing"; exit 1; }
+          SHA1=$("$APKSIGNER" verify --print-certs "$APK" 2>/dev/null | grep -oiE 'sha-1 digest: [0-9a-f:]+' | head -1 | awk '{print $NF}' | normfp)
+          [ "${#SHA1}" = 40 ] || { echo "FATAL: bad APK fingerprint ($SHA1)"; exit 1; }
+          if [ "$SHA1" = "5e8f16062ea3dc2c4a0d547876baa6f38cabf625" ]; then echo "FATAL: debug-signed (Play rejects)"; exit 1; fi
+          ASHA1=$(unzip -p "$AAB" 'META-INF/*.RSA' | openssl pkcs7 -inform DER -print_certs 2>/dev/null | openssl x509 -fingerprint -sha1 -noout 2>/dev/null | grep -oiE '[0-9a-f:]{40,59}' | head -1 | normfp)
+          [ "$ASHA1" = "$SHA1" ] || { echo "FATAL: AAB cert ($ASHA1) != APK cert ($SHA1)"; exit 1; }
+          AAPT=$(ls "$ANDROID_HOME"/build-tools/*/aapt2 2>/dev/null | head -1)
+          if "$AAPT" dump badging "$APK" 2>/dev/null | grep -q "application-debuggable"; then echo "FATAL: debuggable=true"; exit 1; fi
+          VER=$(python3 -c "import json;print(json.load(open('app.json'))['expo']['version'])")
+          CODE=$(python3 -c "import json;print(json.load(open('app.json'))['expo']['android']['versionCode'])")
+          echo "SIGNING OK: version $VER (code $CODE) cert $SHA1"
+
+      - name: Upload APK + AAB artifacts (for Play Console upload)
+        uses: actions/upload-artifact@v4
+        with:
+          name: deenmate-guest-play-build
+          path: |
+            apps/deenmate-mobile/android/app/build/outputs/apk/release/app-release.apk
+            apps/deenmate-mobile/android/app/build/outputs/bundle/release/app-release.aab
+          retention-days: 7
+          if-no-files-found: error
